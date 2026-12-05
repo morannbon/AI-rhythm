@@ -217,7 +217,7 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmEvidenceIdentityContext identityContext)
     {
         var service = item.EventIdentity is null ? default : ServiceIdentityOf(item.EventIdentity);
-        var workKey = CanonicalWorkKey(item.Title, service, identityContext);
+        var workKey = CanonicalWorkKey(item.Title, service, identityContext, item.Start);
         return workKey.Length >= 3 ? workKey : RecommendationIdentityKey(item);
     }
 
@@ -371,7 +371,7 @@ internal static partial class AIrhythmRecommendationEngine
             IReadOnlyDictionary<string, int[]> numericEvidenceValuesByService,
             IReadOnlyDictionary<AIrhythmLocalWorkAliasKey, string> workAliases,
             IReadOnlyDictionary<string, string> externalCanonicalTitles,
-            IReadOnlyDictionary<string, string> normalizationPromotions)
+            IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry> normalizationPromotions)
         {
             NumericLocalValuesByService = numericLocalValuesByService;
             NumericEvidenceValuesByService = numericEvidenceValuesByService;
@@ -384,7 +384,11 @@ internal static partial class AIrhythmRecommendationEngine
         public IReadOnlyDictionary<string, int[]> NumericEvidenceValuesByService { get; }
         public IReadOnlyDictionary<AIrhythmLocalWorkAliasKey, string> WorkAliases { get; }
         public IReadOnlyDictionary<string, string> ExternalCanonicalTitles { get; }
-        public IReadOnlyDictionary<string, string> NormalizationPromotions { get; }
+        public IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry> NormalizationPromotions { get; }
+        // Snapshot-scoped evidence. No learned title rule survives a refreshed
+        // corpus except through the existing multi-day normalization memory.
+        internal QuotedDescriptionRoleEvidence? QuotedDescriptionRoles { get; set; }
+
         // Current-snapshot independent EPG corroboration. Never stored as a learned user preference.
         // Only an unambiguous repeated broadcast classification can correct contradictory stored history.
         internal IReadOnlyDictionary<BroadcastGenreEvidenceKey, string> CorroboratedWorkGenres { get; set; }
@@ -407,6 +411,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 保存・読込 — Title-only transforms are immutable within one snapshot. Reuse them when the same programme
         // name occurs across services/dates; never cache service-dependent work decisions.
         internal Dictionary<string, string[]> TitleTokens { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, string> InterpretedAiredTitles { get; } = new(StringComparer.Ordinal);
         internal Dictionary<string, string> PromotionLookupKeys { get; } = new(StringComparer.Ordinal);
         // Same title, same broadcast form/explicit-genre evidence for the life of this snapshot.
         // The context is discarded on refresh, so no global unbounded title cache is retained.
@@ -422,7 +427,7 @@ internal static partial class AIrhythmRecommendationEngine
         internal int PromotionKeyCacheMisses { get; set; }
 #endif
         internal Dictionary<AIrhythmLocalWorkCacheKey, string> LocalWorkKeys { get; } = new();
-        internal Dictionary<AIrhythmLocalWorkCacheKey, string> CanonicalWorkResolutions { get; } = new();
+        internal Dictionary<(string Title, AIrhythmServiceIdentity Service, int AiringYear), string> CanonicalWorkResolutions { get; } = new();
         internal int LocalWorkKeyCacheHits { get; set; }
         internal int LocalWorkKeyCacheMisses { get; set; }
         internal Dictionary<AIrhythmLocalEpisodeCacheKey, AIrhythmLocalEpisodeCacheValue> LocalEpisodeIdentities { get; } = new();

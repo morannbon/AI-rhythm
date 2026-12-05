@@ -14,6 +14,13 @@ internal static partial class AIrhythmRecommendationEngine
         var externalCanonicalTitles = AIrhythmDataState.GetExternalPreEvaluationCanonicalTitles();
         var normalizationPromotions = AIrhythmDataState.GetNormalizationPromotions();
         var context = new AIrhythmEvidenceIdentityContext(numeric, numericEvidence, aliases, externalCanonicalTitles, normalizationPromotions);
+        // Learn descriptive text roles from independent current EPG examples.
+        // Every caller of CanonicalWorkKey shares this one assessed snapshot.
+        context.QuotedDescriptionRoles = LearnQuotedDescriptionRoles(snapshot.Events.Select(x => x.Title ?? string.Empty)
+            .Concat(AIrhythmDataState.GetNormalizationLearnerObservedTitles()));
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        AIrhythmDataState.WriteDeveloperLog($"QUOTED_DESCRIPTION_ROLE_LEARNING result=ASSESSED independentDescriptions={context.QuotedDescriptionRoles.IndependentDescriptionWorks} independentContinuations={context.QuotedDescriptionRoles.IndependentContinuationWorks} supportedUnpunctuated={context.QuotedDescriptionRoles.SupportsUnpunctuatedDescription} model=snapshot_corpus_structural_role_evidence training=independent_work_families source=epg_plus_cross_day_title_memory memory=independent_work_hash_v1 storageMutation=learning_evidence_only");
+#endif
         context.CorroboratedWorkGenres = BuildCorroboratedWorkGenres(snapshot.Events, context);
         context.HistoricalWorkGenres = BuildHistoricalWorkGenreEvidence(snapshot.History, context);
         // Earlier evidence gathering must not retain pre-assessment Genre values.
@@ -229,7 +236,7 @@ internal static partial class AIrhythmRecommendationEngine
             {
                 Item = item,
                 Service = ServiceIdentityOf(item),
-                Work = CanonicalWorkKey(item.ProgramTitle, ServiceIdentityOf(item), context),
+                Work = CanonicalWorkKey(item.ProgramTitle, ServiceIdentityOf(item), context, item.ActualStart ?? item.Start),
                 Form = HistoricalGenreFormCached(item.ProgramTitle, item.Genre, context)
             })
             .Where(x => x.Service.IsValid && x.Work.Length > 0 && x.Form == "ordinary")
@@ -388,20 +395,43 @@ internal static partial class AIrhythmRecommendationEngine
         var raw = (title ?? string.Empty).Trim();
         if (raw.Length == 0)
             return string.Empty;
+        // This function changes a title ONLY with independently verified external
+        // catalogue evidence. Local grammatical inference must never mark the
+        // result as external evidence in CanonicalEvidenceFacts.
         if (context.ExternalCanonicalTitles.Count == 0)
+            return raw;
+        // The catalogue has a tiny confirmed key set relative to the EPG. Probe it
+        // BEFORE invoking title grammar. A key absent from the catalogue cannot
+        // change identity, irrespective of broadcast role or learned descriptions.
+        var key = ExternalPreEvaluationTitleKey(raw);
+        if (key.Length == 0 || !context.ExternalCanonicalTitles.TryGetValue(key, out var canonical)
+            || string.IsNullOrWhiteSpace(canonical))
             return raw;
         // 外部情報 — External catalog aliases cannot turn a promotional broadcast into the advertised programme: its
         // derived identity is a local structural fact.
         if (TitleEvidence(raw, context).Relation == AIrhythmDerivedProgramRelation.Promo)
             return raw;
         // 外部情報 — A composite title containing an on-air show and a different show's announcement is not an
-        // unambiguous external catalogue alias.
-        if (!string.Equals(AiredTitleEvidenceText(raw), raw, StringComparison.Ordinal))
+        // unambiguous external catalogue alias. This includes evidence confirmed by the local role learner.
+        if (!string.Equals(AiredTitleEvidenceText(raw), raw, StringComparison.Ordinal)
+            || !string.Equals(InterpretedAiredTitle(raw, context), raw, StringComparison.Ordinal))
             return raw;
-        var key = ExternalPreEvaluationTitleKey(raw);
-        return key.Length > 0 && context.ExternalCanonicalTitles.TryGetValue(key, out var canonical) && !string.IsNullOrWhiteSpace(canonical)
-            ? canonical
-            : raw;
+        return canonical;
+    }
+
+    // Local Work-role evidence is intentionally distinct from external-catalogue
+    // canonicalization. The original EPG title stays immutable and local role
+    // inference never generates the UsesExternalCanonicalTitle provenance flag.
+    private static string InterpretedAiredTitle(string title, AIrhythmEvidenceIdentityContext context)
+    {
+        // All consumers share the same title-role classifier. Its evidence is
+        // fixed before the snapshot is evaluated. Cache only its immutable
+        // title-only projection within this snapshot, never across learner updates.
+        if (context.InterpretedAiredTitles.TryGetValue(title, out var cached))
+            return cached;
+        var interpreted = AiredTitleEvidenceTextCore(title, context.QuotedDescriptionRoles);
+        context.InterpretedAiredTitles.Add(title, interpreted);
+        return interpreted;
     }
 
     internal static string ExternalPreEvaluationTitleKey(string? title)
@@ -491,19 +521,23 @@ internal static partial class AIrhythmRecommendationEngine
         return computed;
     }
 
-    internal static string CanonicalWorkKey(string? title, AIrhythmServiceIdentity service, AIrhythmEvidenceIdentityContext context)
+    internal static string CanonicalWorkKey(string? title, AIrhythmServiceIdentity service,
+        AIrhythmEvidenceIdentityContext context, DateTimeOffset? airing = null)
     {
-        var analysisTitle = PreEvaluationTitle(title, context);
-        return CanonicalWorkIdentity(analysisTitle, service, context);
+        var externalTitle = PreEvaluationTitle(title, context);
+        var analysisTitle = InterpretedAiredTitle(externalTitle, context);
+        return CanonicalWorkIdentity(analysisTitle, service, context, airing);
     }
 
     // 録画実績・復旧 — Recordings, reservations, events, and title lookups resolve the same Work identity.
     private static string CanonicalWorkIdentity(
         string analysisTitle,
         AIrhythmServiceIdentity service,
-        AIrhythmEvidenceIdentityContext context)
+        AIrhythmEvidenceIdentityContext context,
+        DateTimeOffset? airing = null)
     {
-        return CanonicalWorkIdentity(analysisTitle, service, context, LocalWorkKeyCached(analysisTitle, service, context));
+        return CanonicalWorkIdentity(analysisTitle, service, context,
+            LocalWorkKeyCached(analysisTitle, service, context), airing);
     }
 
     // 保存・読込 — When canonical facts already computed the service-scoped local key, pass it through. The
@@ -513,9 +547,12 @@ internal static partial class AIrhythmRecommendationEngine
         string analysisTitle,
         AIrhythmServiceIdentity service,
         AIrhythmEvidenceIdentityContext context,
-        string localWorkKey)
+        string localWorkKey,
+        DateTimeOffset? airing = null)
     {
-        var resolutionKey = new AIrhythmLocalWorkCacheKey(analysisTitle, service);
+        // A title can recur in different calendar years. Do not reuse a cached annual Work
+        // resolution from another airing of the same title in this snapshot.
+        var resolutionKey = (Title: analysisTitle, Service: service, AiringYear: airing?.Year ?? 0);
         if (context.CanonicalWorkResolutions.TryGetValue(resolutionKey, out var resolved))
             return resolved;
 
@@ -526,6 +563,15 @@ internal static partial class AIrhythmRecommendationEngine
         {
             context.CanonicalWorkResolutions[resolutionKey] = localWorkKey;
             return localWorkKey;
+        }
+
+        // 作品識別 — Resolve annual tournament identity before service aliases and persisted
+        // normalization promotions. One Work identity is shared by history, learning, discovery,
+        // ranking, recommendations and search rather than patched in each consumer.
+        if (TryCanonicalTournamentWork(analysisTitle, airing, out var tournamentKey, out _))
+        {
+            context.CanonicalWorkResolutions[resolutionKey] = tournamentKey;
+            return tournamentKey;
         }
 
         // 作品識別 — The explicit tournament day/part belongs to Event/Part rather than Work. Earlier
@@ -552,6 +598,34 @@ internal static partial class AIrhythmRecommendationEngine
             return localWorkKey;
         }
 
+        // The same structural Work is checked by evidence aliases, complete-Work
+        // protection, and learner promotions. Resolve it lazily once per title
+        // resolution instead of allocating separate canonical parses each time.
+        CanonicalTitleParts parsed = default;
+        var parsedReady = false;
+        CanonicalTitleParts ParsedWork()
+        {
+            if (!parsedReady)
+            {
+                parsed = ParseCanonicalTitleParts(analysisTitle);
+                parsedReady = true;
+            }
+            return parsed;
+        }
+        var settledReady = false;
+        var settledWork = false;
+        bool SettledCurrentWork()
+        {
+            if (!settledReady)
+            {
+                var parts = ParsedWork();
+                settledWork = string.Equals(CompactIdentity(parts.Work), localWorkKey, StringComparison.OrdinalIgnoreCase)
+                    && HasSettledAiringWorkBoundary(analysisTitle, parts);
+                settledReady = true;
+            }
+            return settledWork;
+        }
+
         var canonical = CanonicalizeLocalWorkKey(localWorkKey, service, context.WorkAliases);
         var evidencedSeriesBoundary = false;
         if (string.Equals(canonical, localWorkKey, StringComparison.OrdinalIgnoreCase)
@@ -565,34 +639,26 @@ internal static partial class AIrhythmRecommendationEngine
         // Ordinary ambiguous work titles retain their evidence-backed aliases unchanged.
         if (canonical.Length < localWorkKey.Length && !evidencedSeriesBoundary)
         {
-            var settledParts = ParseCanonicalTitleParts(analysisTitle);
-            if (string.Equals(CompactIdentity(settledParts.Work), localWorkKey, StringComparison.OrdinalIgnoreCase)
-                && HasSettledAiringWorkBoundary(analysisTitle, settledParts))
+            if (SettledCurrentWork())
                 canonical = localWorkKey;
         }
         // 作品識別 — Both evidence-backed aliases and learner promotions must respect the identical complete-Work
         // boundary. A learner must not reinstate a shorter prefix that a locally parsed, structurally
         // inseparable work rejected. Parse only when a shortening candidate actually exists.
-        CanonicalTitleParts parsed = default;
-        var parsedReady = false;
         bool WouldDiscardCompleteWork(string candidate)
         {
             if (candidate.Length < 3 || candidate.Length >= localWorkKey.Length
                 || localWorkKey.Length - candidate.Length < 3
                 || !localWorkKey.StartsWith(candidate, StringComparison.OrdinalIgnoreCase))
                 return false;
-            if (!parsedReady)
-            {
-                parsed = ParseCanonicalTitleParts(analysisTitle);
-                parsedReady = true;
-            }
-            return string.Equals(CompactIdentity(parsed.Work), localWorkKey, StringComparison.OrdinalIgnoreCase)
-                && string.IsNullOrWhiteSpace(parsed.Episode)
-                && string.IsNullOrWhiteSpace(parsed.Part)
-                && string.IsNullOrWhiteSpace(parsed.Subtitle)
-                && string.IsNullOrWhiteSpace(parsed.Event)
-                && string.IsNullOrWhiteSpace(parsed.Stage)
-                && string.IsNullOrWhiteSpace(parsed.BroadcastAttribute);
+            var parts = ParsedWork();
+            return string.Equals(CompactIdentity(parts.Work), localWorkKey, StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(parts.Episode)
+                && string.IsNullOrWhiteSpace(parts.Part)
+                && string.IsNullOrWhiteSpace(parts.Subtitle)
+                && string.IsNullOrWhiteSpace(parts.Event)
+                && string.IsNullOrWhiteSpace(parts.Stage)
+                && string.IsNullOrWhiteSpace(parts.BroadcastAttribute);
         }
         // Two distinct selected recordings with a shared strong title boundary establish a
         // recurring programme. Do not veto that evidence with the fallback complete-work rule.
@@ -607,26 +673,24 @@ internal static partial class AIrhythmRecommendationEngine
             : PromotionLookupKeyCached(analysisTitle, context);
         if (promotionKey.Length > 0
             && context.NormalizationPromotions.TryGetValue(promotionKey, out var promoted)
-            && !string.IsNullOrWhiteSpace(promoted))
+            && !string.IsNullOrWhiteSpace(promoted.LearnedWork))
         {
             // 作品識別 — A same-service parenthesized episode sequence takes precedence. Otherwise a structurally
             // complete Work must not be reduced merely because the learned prefix has survived across observation
             // days.
             var promotionDiscardsSettledWork = false;
-            if (promoted.Length < localWorkKey.Length)
-            {
-                var settledParts = ParseCanonicalTitleParts(analysisTitle);
-                promotionDiscardsSettledWork = string.Equals(
-                        CompactIdentity(settledParts.Work), localWorkKey, StringComparison.OrdinalIgnoreCase)
-                    && HasSettledAiringWorkBoundary(analysisTitle, settledParts);
-            }
+            if (promoted.LearnedWork.Length < localWorkKey.Length && !promoted.IndependentFamilyEvidence)
+                promotionDiscardsSettledWork = SettledCurrentWork();
+            // An independently repeated Work with several distinct, time-clustered broadcast
+            // parts may bridge a locally unrecognized suffix. Ordinary promotions still obey
+            // the complete-Work veto; explicit films and annual Works were protected above.
             if (!(canonical.Length > 0
-                && !string.Equals(canonical, promoted, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(canonical, promoted.LearnedWork, StringComparison.OrdinalIgnoreCase)
                 && (localEvidenceAliasConfirmed || evidencedSeriesBoundary || IsCorroboratedParenthesizedWorkSequence(
                     analysisTitle, service, context.NumericLocalValuesByService)))
-                && !WouldDiscardCompleteWork(promoted)
+                && (promoted.IndependentFamilyEvidence || !WouldDiscardCompleteWork(promoted.LearnedWork))
                 && !promotionDiscardsSettledWork)
-                canonical = promoted;
+                canonical = promoted.LearnedWork;
         }
         context.CanonicalWorkResolutions[resolutionKey] = canonical;
         return canonical;
@@ -692,8 +756,9 @@ internal static partial class AIrhythmRecommendationEngine
         var canonicalDetailStart = GC.GetAllocatedBytesForCurrentThread();
 #endif
         var rawTitle = (title ?? string.Empty).Trim();
-        var analysisTitle = PreEvaluationTitle(rawTitle, context);
-        var usesExternalCanonicalTitle = !string.Equals(analysisTitle, rawTitle, StringComparison.Ordinal);
+        var externalTitle = PreEvaluationTitle(rawTitle, context);
+        var usesExternalCanonicalTitle = !string.Equals(externalTitle, rawTitle, StringComparison.Ordinal);
+        var analysisTitle = InterpretedAiredTitle(externalTitle, context);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var canonicalAfterPreEvaluation = GC.GetAllocatedBytesForCurrentThread();
         context.CanonicalPreEvaluationTitleBytes += canonicalAfterPreEvaluation - canonicalDetailStart;
@@ -717,7 +782,7 @@ internal static partial class AIrhythmRecommendationEngine
             context.CanonicalLocalWorkKeyHitBytes += localWorkAllocation;
         }
 #endif
-        var canonicalWorkKey = CanonicalWorkIdentity(analysisTitle, service, context, localWorkKey);
+        var canonicalWorkKey = CanonicalWorkIdentity(analysisTitle, service, context, localWorkKey, start);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var canonicalAfterAliasResolution = GC.GetAllocatedBytesForCurrentThread();
         context.CanonicalAliasResolutionBytes += canonicalAfterAliasResolution - canonicalAfterLocalWorkKey;
@@ -807,11 +872,22 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmEvidenceIdentityContext context)
     {
         var service = ServiceIdentityOf(item);
-        var analysisTitle = PreEvaluationTitle(item.ProgramTitle, context);
+        var externalTitle = PreEvaluationTitle(item.ProgramTitle, context);
+        var analysisTitle = InterpretedAiredTitle(externalTitle, context);
         var localWorkKey = LocalWorkKeyCached(analysisTitle, service, context);
-        var canonicalWorkKey = CanonicalWorkIdentity(analysisTitle, service, context, localWorkKey);
+        var aired = item.ActualStart ?? item.Start;
+        var canonicalWorkKey = CanonicalWorkIdentity(analysisTitle, service, context, localWorkKey, aired);
 
-        var displayTitle = SeriesDisplayTitle(item.ProgramTitle);
+        // Presentation follows the already settled Work, including its annual identity.
+        if (TryCanonicalTournamentWork(analysisTitle, aired, out var annualWork, out var tournamentDisplay)
+            && string.Equals(annualWork, canonicalWorkKey, StringComparison.OrdinalIgnoreCase))
+            return tournamentDisplay;
+
+        // Project the same Work role used for grouping. Do not revive a suffix
+        // that the corpus-supported title boundary excluded from its identity.
+        var displayTitle = SeriesDisplayTitle(
+            string.Equals(analysisTitle, externalTitle, StringComparison.Ordinal)
+                ? item.ProgramTitle : analysisTitle);
         if (IsCorroboratedParenthesizedWorkSequence(item.ProgramTitle, service, context.NumericLocalValuesByService)
             && TryParseTrailingParenthesizedNumber(item.ProgramTitle, out var stem, out _))
         {
@@ -1009,6 +1085,9 @@ internal static partial class AIrhythmRecommendationEngine
         var externalTitles = string.Join(";", context.ExternalCanonicalTitles
             .OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
             .Select(x => $"{x.Key}->{x.Value}"));
+        var promotions = string.Join(";", context.NormalizationPromotions
+            .OrderBy(x => x.Key, StringComparer.Ordinal)
+            .Select(x => $"{x.Key}->{x.Value.LearnedWork}|{x.Value.IndependentFamilyEvidence}"));
         var corroboratedGenres = string.Join(";", context.CorroboratedWorkGenres
             .OrderBy(x => x.Key.Work, StringComparer.OrdinalIgnoreCase)
             .ThenBy(x => x.Key.Form, StringComparer.OrdinalIgnoreCase)
@@ -1018,7 +1097,7 @@ internal static partial class AIrhythmRecommendationEngine
             .OrderBy(x => x.Key.Work, StringComparer.OrdinalIgnoreCase)
             .ThenBy(x => x.Key.Service.ToString(), StringComparer.OrdinalIgnoreCase)
             .Select(x => $"{x.Key.Work}|{x.Key.Service}->{x.Value.Genre}|{x.Value.Ambiguous}"));
-        return $"{numeric}#{aliases}#{externalTitles}#{corroboratedGenres}#{historicalGenres}";
+        return $"{numeric}#{aliases}#{externalTitles}#{promotions}#{corroboratedGenres}#{historicalGenres}";
     }
 
     internal readonly record struct AIrhythmLocalEpisodeIdentity(
@@ -1466,6 +1545,11 @@ internal static partial class AIrhythmRecommendationEngine
     {
         identity = default;
         if (string.IsNullOrWhiteSpace(title))
+            return false;
+        // A structural tournament day/segment is not a serialized story episode.
+        // This gate shares the canonical parser with Work and the numeric history index.
+        if (MayContainTournamentScheduleSuffix(title) && HasTournamentWorkBoundary(title)
+            && HasParsedTournamentBroadcastSchedule(ParseCanonicalTitleParts(title)))
             return false;
 
         var isReplay = IsReplayTitle(title);
@@ -2495,6 +2579,7 @@ internal static partial class AIrhythmRecommendationEngine
         {
             CachedScoreSnapshot = null;
             CachedScoreExternalEvidenceGeneration = -1;
+            CachedScoreIdentityFingerprint = string.Empty;
             CachedScoreRecommendations = null;
             CachedCalibrationCandidates = new();
         }

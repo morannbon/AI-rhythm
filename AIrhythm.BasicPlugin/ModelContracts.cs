@@ -80,12 +80,11 @@ internal enum AIrhythmExternalEvidenceVerdict
 internal enum AIrhythmExternalEvidenceVerdictReason
 {
     InsufficientEvidence = 0,
-    CanonicalTitleMatch,
-    AliasMatch,
-    ProviderConfidence,
-    EpisodeNumberMatch,
-    EpisodeNumberConflict,
-    NotApplicable
+    CanonicalTitleMatch = 1,
+    AliasMatch = 2,
+    EpisodeNumberMatch = 4,
+    EpisodeNumberConflict = 5,
+    NotApplicable = 6
 }
 
 internal enum AIrhythmExternalEvidenceSummaryStatus
@@ -176,7 +175,8 @@ internal sealed record AIrhythmExternalEvidence(
     double Confidence,
     DateTimeOffset AcquiredAt,
     AIrhythmExternalEvidenceVerdict Verdict = AIrhythmExternalEvidenceVerdict.Unresolved,
-    AIrhythmExternalEvidenceVerdictReason VerdictReason = AIrhythmExternalEvidenceVerdictReason.InsufficientEvidence);
+    AIrhythmExternalEvidenceVerdictReason VerdictReason = AIrhythmExternalEvidenceVerdictReason.InsufficientEvidence,
+    string ParentShowId = "");
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
 internal sealed record AIrhythmExternalLookupTrace(
     DateTimeOffset OccurredAt,

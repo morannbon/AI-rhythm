@@ -232,6 +232,10 @@ internal static partial class AIrhythmDataState
 
         // Recording finalization persists recovery evidence independently of opening the UI or
         // preference-learning eligibility. A write failure retains the journal dirty month for retry.
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        if (AIrhythmRecoveryEvidencePolicy.IsDefective(matched))
+            WriteDeveloperLog($"RECOVERY_FINALIZED_INTAKE station={matched.ServiceName} programme={matched.ProgramTitle} scheduled={matched.ScheduledStartTime:yyyy-MM-dd HH:mm} result=DEFECTIVE action=journal_merge_pending_verification");
+#endif
         MergeRecoveryAttempts(context, new[] { matched }, Array.Empty<TvAirRecordingHistoryDto>());
         if (matched.ResultFinalized)
         {

@@ -21,6 +21,7 @@ internal static partial class AIrhythmRecommendationEngine
     private static readonly object ScoreResultCacheGate = new();
     private static AIrhythmRuntimeSnapshot? CachedScoreSnapshot;
     private static long CachedScoreExternalEvidenceGeneration = -1;
+    private static string CachedScoreIdentityFingerprint = string.Empty;
     private static AIrhythmRecommendation[]? CachedScoreRecommendations;
     private static Dictionary<AIrhythmCalibrationEventKey, AIrhythmEvidenceCalibrationCandidate> CachedCalibrationCandidates = new();
     private static readonly Dictionary<AIrhythmCalibrationEventKey, (AIrhythmEvidenceCalibrationCandidate Candidate, DateTimeOffset CapturedAt)> PendingPreChoiceCalibrationCandidates = new();
@@ -569,13 +570,22 @@ internal static partial class AIrhythmRecommendationEngine
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var promotionStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-        var promotionSignals = BuildNormalizationPromotionSignals(source, rows);
+        // A separately corroborated family of broadcasts may establish a Work boundary
+        // even when the old title parser treats each broadcast part as a complete Work.
+        // It is assessed from observed titles and airing dates, not a programme keyword list.
+        var establishedSignals = BuildNormalizationPromotionSignals(source, rows);
+        var familySignals = BuildIndependentFamilyPromotionSignals(source, snapshot.Events, snapshot.History, snapshot.Reservations);
+        var promotionSignals = establishedSignals.Concat(familySignals)
+            .GroupBy(x => x.AliasKey, StringComparer.Ordinal)
+            .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
+            .Select(g => g.OrderByDescending(x => x.IndependentFamilyEvidence).ThenByDescending(x => x.Confidence).First())
+            .ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_LEARNER_PROMOTION_INDEX elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(promotionStarted).TotalMilliseconds:0} sourceTitles={source.Length} eligible={rows.Count(IsNormalizationPromotionEligible)} signals={promotionSignals.Count} semantics=unchanged");
+        AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_LEARNER_PROMOTION_INDEX elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(promotionStarted).TotalMilliseconds:0} sourceTitles={source.Length} eligible={rows.Count(IsNormalizationPromotionEligible)} established={establishedSignals.Count} family={familySignals.Count} signals={promotionSignals.Length} semantics=independent_family_evidence_v1");
 #endif
         AIrhythmDataState.UpdateNormalizationPromotions(promotionSignals);
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_PROMOTION result=EVALUATED signals={promotionSignals.Count} gate=validated+survivor+longterm_stable+quality_clean+collision_safe+consensus productionMutation=True canonicalMutation=True titleSpecificRules=False");
+        AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_PROMOTION result=EVALUATED signals={promotionSignals.Length} gate=strict_survivor_or_independent_cross_title_airing_consensus productionMutation=True canonicalMutation=True titleSpecificRules=False");
         #endif
 
         return new NormalizationLearnerShadowModel(currentSource.ToHashSet(StringComparer.Ordinal), rows);
@@ -651,8 +661,8 @@ internal static partial class AIrhythmRecommendationEngine
             if (candidates.Count == 0)
                 continue;
 
-            // 作品識別 — An anchored prefix must not swallow a distinct longer Work without an independently parsed
-            // episode/content boundary. This is the existing gate.
+            // 作品識別 — Ordinary learned prefixes still need a parsed boundary. The independent
+            // broadcast-family assessor has its own corroboration and separate promotion provenance.
             var parsed = ParseCanonicalTitleParts(title);
             var localParsedWork = CompactIdentity(parsed.Work);
             var recognizedBoundary = !string.IsNullOrWhiteSpace(parsed.Episode)
@@ -699,6 +709,167 @@ internal static partial class AIrhythmRecommendationEngine
             .Select(g => g.Key)
             .ToHashSet(StringComparer.Ordinal);
         return signals.Where(x => supportedWorks.Contains(x.LearnedWork)).ToArray();
+    }
+
+
+    // 作品識別 — Learn an independent boundary from an established Work plus short-lived
+    // sibling broadcast parts. The EPG, reservation and recording dates are structural
+    // observations only; they do not create user-preference evidence. A stable second
+    // series/edition with one repeated Work key is deliberately NOT a sibling family.
+    private sealed record NormalizationFamilyTitle(string Key, string Work);
+    private sealed record NormalizationFamilyAiring(string Key, DateTimeOffset Start);
+
+    private sealed class NormalizationFamilyPrefixNode
+    {
+        internal Dictionary<char, NormalizationFamilyPrefixNode> Children { get; } = new();
+        internal string? EstablishedWork { get; set; }
+    }
+
+    private static IReadOnlyList<AIrhythmNormalizationPromotionSignal> BuildIndependentFamilyPromotionSignals(
+        IReadOnlyList<string> source,
+        IReadOnlyList<TvAirProgramEventDto> events,
+        IReadOnlyList<TvAirRecordingHistoryDto> history,
+        IReadOnlyList<TvAirReservationDto> reservations)
+    {
+        var titles = source.Select(title =>
+            new NormalizationFamilyTitle(CompactIdentity(title), EvidenceSeriesKey(title)))
+            .Where(x => x.Key.Length >= 8 && x.Work.Length >= 8)
+            .GroupBy(x => x.Key, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToArray();
+
+        // Strong roots need independently recorded broadcasts on multiple dates.
+        // Repeated EPG projections alone cannot establish a base programme.
+        var recordedRootDays = history
+            .Where(x => !string.IsNullOrWhiteSpace(x.ProgramTitle))
+            .GroupBy(x => EvidenceSeriesKey(NormalizationLearnerComparableTitle(x.ProgramTitle)), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(x => DateOnly.FromDateTime((x.ActualStart ?? x.Start).Date))
+                .Distinct().Count(), StringComparer.Ordinal);
+        var rootKeys = titles.Where(x => x.Key.StartsWith(x.Work, StringComparison.Ordinal))
+            .GroupBy(x => x.Work, StringComparer.Ordinal)
+            .Where(g => g.Count() >= 4 && recordedRootDays.TryGetValue(g.Key, out var days) && days >= 3)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        if (rootKeys.Count == 0)
+            return Array.Empty<AIrhythmNormalizationPromotionSignal>();
+
+        var airings = events.Select(x => new NormalizationFamilyAiring(
+                CompactIdentity(NormalizationLearnerComparableTitle(x.Title)), x.Start))
+            .Concat(history.Select(x => new NormalizationFamilyAiring(
+                CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle)), x.ActualStart ?? x.Start)))
+            .Concat(reservations.Select(x => new NormalizationFamilyAiring(
+                CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle)), x.Start)))
+            .Where(x => x.Key.Length >= 8 && x.Start != default)
+            .DistinctBy(x => (x.Key, x.Start.UtcDateTime.Ticks))
+            .ToArray();
+        var airingsByTitle = airings.ToLookup(x => x.Key, StringComparer.Ordinal);
+        // Existing broadcast-form authority prevents promotional or cinematic
+        // derivatives from serving as cross-title family evidence.
+        var protectedTitleKeys = events.Where(x => BroadcastForm(x.Title) is "film" or "promotion")
+            .Select(x => CompactIdentity(NormalizationLearnerComparableTitle(x.Title)))
+            .Concat(history.Where(x => BroadcastForm(x.ProgramTitle) is "film" or "promotion")
+                .Select(x => CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle))))
+            .ToHashSet(StringComparer.Ordinal);
+        var rootAirings = new Dictionary<string, HashSet<DateOnly>>(StringComparer.Ordinal);
+        foreach (var title in titles.Where(x => rootKeys.Contains(x.Work)))
+        {
+            if (!rootAirings.TryGetValue(title.Work, out var days))
+                rootAirings[title.Work] = days = new HashSet<DateOnly>();
+            foreach (var airing in airingsByTitle[title.Key])
+                days.Add(DateOnly.FromDateTime(airing.Start.Date));
+        }
+        // An established family must recur on three broadcast dates. Repeated
+        // projections of one event and a single marathon do not establish a root.
+        rootKeys.RemoveWhere(key => !rootAirings.TryGetValue(key, out var days) || days.Count < 3);
+        if (rootKeys.Count == 0)
+            return Array.Empty<AIrhythmNormalizationPromotionSignal>();
+
+        var tree = new NormalizationFamilyPrefixNode();
+        foreach (var root in rootKeys)
+        {
+            var node = tree;
+            foreach (var character in root)
+            {
+                if (!node.Children.TryGetValue(character, out var child))
+                    node.Children[character] = child = new NormalizationFamilyPrefixNode();
+                node = child;
+            }
+            node.EstablishedWork = root;
+        }
+
+        var siblings = new Dictionary<string, List<NormalizationFamilyTitle>>(StringComparer.Ordinal);
+        foreach (var title in titles)
+        {
+            var node = tree;
+            for (var i = 0; i < title.Key.Length; i++)
+            {
+                if (!node.Children.TryGetValue(title.Key[i], out var next))
+                    break;
+                node = next;
+                var root = node.EstablishedWork;
+                if (root is null || title.Key.Length - root.Length < 5
+                    || string.Equals(title.Work, root, StringComparison.Ordinal))
+                    continue;
+                if (!title.Work.StartsWith(root, StringComparison.Ordinal)
+                    || title.Work.Length - root.Length < 5
+                    || protectedTitleKeys.Contains(title.Key))
+                    continue;
+                if (!siblings.TryGetValue(root, out var list))
+                    siblings[root] = list = new List<NormalizationFamilyTitle>();
+                list.Add(title);
+            }
+        }
+
+        var result = new List<AIrhythmNormalizationPromotionSignal>();
+        foreach (var (root, descendants) in siblings)
+        {
+            // A branch must contain at least three DIFFERENT locally resolved
+            // children that share a further right-hand stem. One repeating season
+            // or a set of unrelated franchise titles cannot meet this structure.
+            foreach (var branch in descendants.GroupBy(
+                x => x.Key[..Math.Min(x.Key.Length, root.Length + 4)], StringComparer.Ordinal))
+            {
+                var distinctChildren = branch.Select(x => x.Work).Distinct(StringComparer.Ordinal).ToArray();
+                if (distinctChildren.Length < 3)
+                    continue;
+                var family = branch.ToArray();
+                var childOccurrences = family.GroupBy(x => x.Work, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+                if (childOccurrences.Values.Any(count => count > 2))
+                    continue;
+
+                var broadcastMembers = family.SelectMany(x => airingsByTitle[x.Key]
+                        .Select(a => (x.Key, x.Work, a.Start)))
+                    .OrderBy(x => x.Start)
+                    .ToArray();
+                // Do not promote historical lookalikes without observed broadcasts.
+                if (broadcastMembers.Length < 3)
+                    continue;
+                for (var first = 0; first < broadcastMembers.Length; first++)
+                {
+                    var end = first;
+                    while (end < broadcastMembers.Length
+                        && broadcastMembers[end].Start - broadcastMembers[first].Start <= TimeSpan.FromDays(7))
+                        end++;
+                    var matching = broadcastMembers[first..end]
+                        .GroupBy(x => x.Work, StringComparer.Ordinal)
+                        .Select(g => g.First())
+                        .ToArray();
+                    if (matching.Length < 3)
+                        continue;
+                    foreach (var member in matching)
+                        result.Add(new AIrhythmNormalizationPromotionSignal(
+                            member.Key, root, $"family:{root}", 0.95d,
+                            rootAirings[root].Count, rootAirings[root].Count, IndependentFamilyEvidence: true));
+                    break;
+                }
+            }
+        }
+        return result
+            .GroupBy(x => x.AliasKey, StringComparer.Ordinal)
+            .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
+            .Select(g => g.First())
+            .ToArray();
     }
 
     private static void LogNormalizationLearnerDisplayedRecognition(

@@ -2,6 +2,183 @@ namespace AIrhythm.BasicPlugin;
 
 internal static partial class AIrhythmDataState
 {
+    // A separate additive feature ledger: one vote per independent quoted Work,
+    // across sessions and days. Never store an inferred answer or a shortened
+    // programme title as its own evidence. Conflicted families count as neither
+    // positive nor negative. The original multi-day title-memory schema stays intact.
+    private const string QuotedDescriptionRoleEvidenceStorageKey = "quoted_description_role_families_v1";
+    private const int QuotedDescriptionRoleEvidenceLimit = 16384;
+    private static readonly object QuotedDescriptionRoleEvidenceGate = new();
+    private sealed record QuotedDescriptionRoleFamily(string WorkHash, bool Descriptive, bool Continuation);
+    private sealed record QuotedDescriptionRoleFamilyState(int SchemaVersion, QuotedDescriptionRoleFamily[] Families);
+
+    internal static (int Descriptive, int Continuation) ObserveQuotedDescriptionRoleFamilies(
+        IReadOnlyCollection<string> descriptiveWorks, IReadOnlyCollection<string> continuationWorks)
+    {
+        static (int Descriptive, int Continuation) Count(
+            IEnumerable<(bool Descriptive, bool Continuation)> values)
+        {
+            var descriptive = 0;
+            var continuation = 0;
+            foreach (var value in values)
+            {
+                if (value.Descriptive == value.Continuation)
+                    continue;
+                if (value.Descriptive) descriptive++;
+                else continuation++;
+            }
+            return (descriptive, continuation);
+        }
+
+        ITvAirPluginRuntimeContext? context;
+        lock (Gate) context = _runtimeContext;
+
+        // Store hashes of independently identified Works, never a dictionary of
+        // programme titles, promotional copy or raw EPG strings.
+        static string FamilyId(string work) => Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(work))).ToLowerInvariant();
+
+        var current = new Dictionary<string, (bool Descriptive, bool Continuation)>(StringComparer.Ordinal);
+        foreach (var work in descriptiveWorks)
+            current[FamilyId(work)] = (true, false);
+        foreach (var work in continuationWorks)
+        {
+            var key = FamilyId(work);
+            current.TryGetValue(key, out var entry);
+            current[key] = (entry.Descriptive, true);
+        }
+        if (context is null)
+            return Count(current.Values);
+
+        lock (QuotedDescriptionRoleEvidenceGate)
+        {
+            var stored = new Dictionary<string, (bool Descriptive, bool Continuation)>(StringComparer.Ordinal);
+            try
+            {
+                var exists = context.Storage.Exists(NormalizationLearnerStorageNamespace,
+                    QuotedDescriptionRoleEvidenceStorageKey);
+                var read = context.Storage.Get(NormalizationLearnerStorageNamespace,
+                    QuotedDescriptionRoleEvidenceStorageKey);
+                var json = read.Succeeded ? read.Value?.Value?.ToString() : null;
+                // Read errors, corrupt data, or a future incompatible schema are
+                // never grounds for replacing a user's accumulated evidence.
+                if (exists && string.IsNullOrWhiteSpace(json))
+                    return Count(current.Values);
+                if (!string.IsNullOrWhiteSpace(json))
+                {
+                    var state = JsonSerializer.Deserialize<QuotedDescriptionRoleFamilyState>(json, JsonOptions);
+                    if (state is null || state.SchemaVersion != 1 || state.Families is null)
+                        return Count(current.Values);
+                    foreach (var x in state.Families)
+                    {
+                        if (x.WorkHash.Length != 64 || !x.WorkHash.All(Uri.IsHexDigit))
+                            return Count(current.Values);
+                        stored[x.WorkHash] = (x.Descriptive, x.Continuation);
+                    }
+                }
+            }
+            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            catch (Exception ex)
+            #else
+            catch (Exception)
+            #endif
+            {
+                // Invalid storage is not evidence that the old learner may be replaced.
+                // Keep the in-memory current evidence, with no destructive write.
+                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                WriteDeveloperLog($"QUOTED_DESCRIPTION_ROLE_MEMORY result=READ_FAILED type={ex.GetType().Name} action=current_only_no_overwrite");
+                #endif
+                return Count(current.Values);
+            }
+
+            var changed = false;
+            foreach (var entry in current)
+            {
+                if (!stored.TryGetValue(entry.Key, out var previous))
+                {
+                    if (stored.Count >= QuotedDescriptionRoleEvidenceLimit)
+                        continue;
+                    stored[entry.Key] = entry.Value;
+                    changed = true;
+                    continue;
+                }
+                var combined = (previous.Descriptive || entry.Value.Descriptive,
+                    previous.Continuation || entry.Value.Continuation);
+                if (combined != previous)
+                {
+                    stored[entry.Key] = combined;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                try
+                {
+                    var state = new QuotedDescriptionRoleFamilyState(1, stored
+                        .OrderBy(x => x.Key, StringComparer.Ordinal)
+                        .Select(x => new QuotedDescriptionRoleFamily(x.Key, x.Value.Descriptive, x.Value.Continuation))
+                        .ToArray());
+                    var result = context.Storage.Set(NormalizationLearnerStorageNamespace,
+                        QuotedDescriptionRoleEvidenceStorageKey, JsonSerializer.Serialize(state, JsonOptions), expectedRevision: null);
+                    #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    if (!result.Succeeded)
+                        WriteDeveloperLog("QUOTED_DESCRIPTION_ROLE_MEMORY result=WRITE_FAILED action=retain_in_memory_learning");
+                    #endif
+                }
+                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                catch (Exception ex)
+                #else
+                catch (Exception)
+                #endif
+                {
+                    #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    WriteDeveloperLog($"QUOTED_DESCRIPTION_ROLE_MEMORY result=WRITE_ERROR type={ex.GetType().Name} action=retain_in_memory_learning");
+                    #endif
+                }
+            }
+            return Count(stored.Values);
+        }
+
+    }
+
+    // Read existing cross-day title observations for the independent right-hand
+    // description-role learner. The original observations remain authoritative;
+    // this read neither mutates storage nor converts a hypothesis into a fact.
+    internal static IReadOnlyList<string> GetNormalizationLearnerObservedTitles()
+    {
+        ITvAirPluginRuntimeContext? context;
+        lock (Gate) context = _runtimeContext;
+        if (context is null)
+            return Array.Empty<string>();
+        try
+        {
+            var stored = context.Storage.Get(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey);
+            var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
+            if (string.IsNullOrWhiteSpace(json))
+                return Array.Empty<string>();
+            var state = JsonSerializer.Deserialize<NormalizationLearnerMemoryState>(json, JsonOptions);
+            if (state?.SchemaVersion != NormalizationLearnerMemorySchemaVersion)
+                return Array.Empty<string>();
+            return (state.Observations ?? Array.Empty<NormalizationLearnerMemoryObservation>())
+                .Where(x => x.DistinctObservationDays > 0 && !string.IsNullOrWhiteSpace(x.ComparableTitle))
+                .Select(x => x.ComparableTitle)
+                .Distinct(StringComparer.Ordinal)
+                .Take(NormalizationLearnerMemoryLimit)
+                .ToArray();
+        }
+        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        catch (Exception ex)
+        #else
+        catch (Exception)
+        #endif
+        {
+            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            WriteDeveloperLog($"QUOTED_DESCRIPTION_ROLE_MEMORY result=READ_FAILED type={ex.GetType().Name} action=current_epg_only");
+            #endif
+            return Array.Empty<string>();
+        }
+    }
+
     internal static Dictionary<string, int> ObserveNormalizationLearnerTitles(IEnumerable<string> currentComparableTitles)
     {
         ITvAirPluginRuntimeContext? context;
@@ -143,7 +320,11 @@ internal static partial class AIrhythmDataState
         var items = incoming
             .Where(x => x is not null
                 && string.Equals(x.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase)
-                && (!string.IsNullOrWhiteSpace(x.CanonicalTitle) || x.Aliases.Count > 0))
+                && x.Verdict == AIrhythmExternalEvidenceVerdict.Supported
+                && (x.VerdictReason is AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch or AIrhythmExternalEvidenceVerdictReason.AliasMatch)
+                && (x.MediaType is "tv" or "alias")
+                && (x.MediaType != "alias" || string.Equals(x.ParentShowId, x.EntityId, StringComparison.Ordinal))
+                && !string.IsNullOrWhiteSpace(x.CanonicalTitle))
             .ToArray();
         if (items.Length == 0)
             return;
@@ -162,7 +343,9 @@ internal static partial class AIrhythmDataState
                 {
                     foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerExternalStructuralObservation>())
                     {
-                        if (!string.Equals(item.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase))
+                        if (!string.Equals(item.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(item.Verdict, AIrhythmExternalEvidenceVerdict.Supported.ToString(), StringComparison.Ordinal)
+                            || string.IsNullOrWhiteSpace(item.EntityId))
                         {
                             changed = true;
                             continue;
@@ -187,6 +370,11 @@ internal static partial class AIrhythmDataState
 
         foreach (var item in items)
         {
+            // Validate and normalize the provider identity once before using it as a persistent key.
+            var entityId = (item.EntityId ?? string.Empty).Trim();
+            if (entityId.Length == 0)
+                continue;
+
             var canonical = (item.CanonicalTitle ?? string.Empty).Trim();
             var aliases = (item.Aliases ?? Array.Empty<string>())
                 .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -195,14 +383,15 @@ internal static partial class AIrhythmDataState
                 .Take(64)
                 .ToArray();
             var canonicalKey = AIrhythmRecommendationEngine.ExternalPreEvaluationTitleKey(canonical);
-            var entityKey = string.IsNullOrWhiteSpace(item.EntityId) ? canonicalKey : item.EntityId.Trim();
-            if (canonicalKey.Length == 0 && aliases.Length == 0)
+            if (canonicalKey.Length == 0)
                 continue;
 
-            var evidenceKey = $"{item.ProviderId}|{entityKey}|{item.Season?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{item.Episode?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{canonicalKey}";
+            // 外部情報 — A verified show ID is the single key for all aliases of the same work.
+            // Episode names are never stored as independent work-identity evidence.
+            var evidenceKey = $"{item.ProviderId}|{entityId}";
             if (observations.TryGetValue(evidenceKey, out var existing))
             {
-                var mergedAliases = existing.Aliases
+                var mergedAliases = (existing.Aliases ?? Array.Empty<string>())
                     .Concat(aliases)
                     .Where(x => !string.IsNullOrWhiteSpace(x))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -210,9 +399,10 @@ internal static partial class AIrhythmDataState
                     .ToArray();
                 var updated = existing with
                 {
+                    EntityId = entityId,
                     CanonicalTitle = canonical.Length > 0 ? canonical : existing.CanonicalTitle,
                     Aliases = mergedAliases,
-                    MediaType = string.IsNullOrWhiteSpace(item.MediaType) ? existing.MediaType : item.MediaType,
+                    MediaType = "tv",
                     Confidence = Math.Max(existing.Confidence, item.Confidence),
                     Verdict = item.Verdict.ToString(),
                     VerdictReason = item.VerdictReason.ToString(),
@@ -227,8 +417,8 @@ internal static partial class AIrhythmDataState
             else
             {
                 observations[evidenceKey] = new NormalizationLearnerExternalStructuralObservation(
-                    evidenceKey, item.ProviderId ?? string.Empty, item.EntityId ?? string.Empty, canonical, aliases,
-                    item.MediaType ?? string.Empty, item.Season, item.Episode, Math.Clamp(item.Confidence, 0.0d, 1.0d),
+                    evidenceKey, item.ProviderId ?? string.Empty, entityId, canonical, aliases,
+                    "tv", null, null, Math.Clamp(item.Confidence, 0.0d, 1.0d),
                     item.Verdict.ToString(), item.VerdictReason.ToString(), item.AcquiredAt, item.AcquiredAt);
                 changed = true;
             }
@@ -250,7 +440,7 @@ internal static partial class AIrhythmDataState
             {
                 var state = new NormalizationLearnerExternalStructuralState(
                     NormalizationLearnerExternalStructuralSchemaVersion,
-                    "normalization_learner_v11_external_structural_memory",
+                    "normalization_learner_v12_verified_work_identity",
                     DateTimeOffset.Now,
                     observations.Values.OrderBy(x => x.EvidenceKey, StringComparer.OrdinalIgnoreCase).ToArray());
                 var json = JsonSerializer.Serialize(state, JsonOptions);
@@ -303,7 +493,10 @@ internal static partial class AIrhythmDataState
             if (state is null || state.SchemaVersion != NormalizationLearnerExternalStructuralSchemaVersion)
                 return result;
             observations = (state.Observations ?? Array.Empty<NormalizationLearnerExternalStructuralObservation>())
-                .Where(x => string.Equals(x.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase))
+                .Where(x => string.Equals(x.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(x.Verdict, AIrhythmExternalEvidenceVerdict.Supported.ToString(), StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(x.EntityId)
+                    && !string.IsNullOrWhiteSpace(x.CanonicalTitle))
                 .ToArray();
         }
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -402,15 +595,28 @@ internal static partial class AIrhythmDataState
                 if (!string.IsNullOrWhiteSpace(json))
                 {
                     var state = JsonSerializer.Deserialize<NormalizationLearnerLongTermState>(json, JsonOptions);
-                    if (state is not null && state.SchemaVersion == NormalizationLearnerLongTermSchemaVersion)
+                    if (state is not null && (state.SchemaVersion == NormalizationLearnerLongTermSchemaVersion
+                        || state.SchemaVersion == 1))
                     {
+                        // 保存・読込 — The earlier work evidence was not identity-verified. Keep local
+                        // days/confidence/role/quality and reset only contaminated external aggregates.
+                        var needsExternalRevalidation = state.SchemaVersion != NormalizationLearnerLongTermSchemaVersion;
                         foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerLongTermObservation>())
                         {
                             if (string.IsNullOrWhiteSpace(item.HypothesisKey) || item.DistinctObservationDays <= 0)
                                 continue;
-                            observations[item.HypothesisKey] = item;
+                            observations[item.HypothesisKey] = needsExternalRevalidation
+                                ? item with
+                                {
+                                    MeanExternalStructuralSupport = 0d,
+                                    MeanExternalProviderReliability = 0d,
+                                    LastExternalProviderCount = 0,
+                                    LastExternalEvidenceCount = 0
+                                }
+                                : item;
                         }
                         loaded = observations.Count;
+                        schemaMismatch = needsExternalRevalidation;
                     }
                     else if (state is not null)
                     {
@@ -516,7 +722,7 @@ internal static partial class AIrhythmDataState
             {
                 var state = new NormalizationLearnerLongTermState(
                     NormalizationLearnerLongTermSchemaVersion,
-                    "normalization_learner_v11_persistent_daily_features_external_structural_support",
+                    "normalization_learner_v12_verified_external_structural_support",
                     DateTimeOffset.Now,
                     observations.Values.OrderBy(x => x.HypothesisKey, StringComparer.Ordinal).ToArray());
                 var json = JsonSerializer.Serialize(state, JsonOptions);
@@ -787,31 +993,31 @@ internal static partial class AIrhythmDataState
         return snapshots;
     }
 
-    internal static IReadOnlyDictionary<string, string> GetNormalizationPromotions()
+    internal static IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry> GetNormalizationPromotions()
     {
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
         if (context is null)
-            return new Dictionary<string, string>(StringComparer.Ordinal);
+            return new Dictionary<string, AIrhythmNormalizationPromotionEntry>(StringComparer.Ordinal);
         try
         {
             var stored = context.Storage.Get(NormalizationPromotionStorageNamespace, NormalizationPromotionStorageKey);
             var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
             if (string.IsNullOrWhiteSpace(json))
-                return new Dictionary<string, string>(StringComparer.Ordinal);
+                return new Dictionary<string, AIrhythmNormalizationPromotionEntry>(StringComparer.Ordinal);
             var state = JsonSerializer.Deserialize<AIrhythmNormalizationPromotionState>(json, JsonOptions);
             if (state is null || state.SchemaVersion != NormalizationPromotionSchemaVersion
                 || !string.Equals(state.LogicVersion, NormalizationPromotionLogicVersion, StringComparison.Ordinal))
-                return new Dictionary<string, string>(StringComparer.Ordinal);
+                return new Dictionary<string, AIrhythmNormalizationPromotionEntry>(StringComparer.Ordinal);
             return (state.Entries ?? Array.Empty<AIrhythmNormalizationPromotionEntry>())
                 .Where(x => !string.IsNullOrWhiteSpace(x.AliasKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
                 .GroupBy(x => x.AliasKey, StringComparer.Ordinal)
                 .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
-                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PromotedAt).First().LearnedWork, StringComparer.Ordinal);
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PromotedAt).First(), StringComparer.Ordinal);
         }
         catch
         {
-            return new Dictionary<string, string>(StringComparer.Ordinal);
+            return new Dictionary<string, AIrhythmNormalizationPromotionEntry>(StringComparer.Ordinal);
         }
     }
 
@@ -827,7 +1033,7 @@ internal static partial class AIrhythmDataState
             .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
             .Select(g => g.OrderByDescending(x => x.Confidence).First())
             .Select(x => new AIrhythmNormalizationPromotionEntry(
-                x.AliasKey, x.LearnedWork, x.HypothesisKey, x.Confidence, x.ObservationDays, x.LongTermDays, now))
+                x.AliasKey, x.LearnedWork, x.HypothesisKey, x.Confidence, x.ObservationDays, x.LongTermDays, now, x.IndependentFamilyEvidence))
             .OrderBy(x => x.AliasKey, StringComparer.Ordinal)
             .ToArray();
         try

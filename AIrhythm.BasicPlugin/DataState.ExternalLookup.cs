@@ -589,7 +589,7 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
             {
                 var tvMazeSearchResult = await AIrhythmExternalLookupAdapter.SearchTvMazeAsync(
                     providerRefresh.TvMaze, context, capability, probe.SearchQuery, cancellationToken).ConfigureAwait(false);
-                searchResults.Add((tvMazeSearchResult, probe.SearchQuery, probe.Query));
+                searchResults.Add((tvMazeSearchResult, probe.SearchQuery, probe.SearchQuery));
                 if (tvMazeSearchResult.Code == TvAirExternalLookupResultCode.RateLimited)
                 {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -634,7 +634,6 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
                 .GroupBy(item => $"{item.ProviderId}:{item.EntityId}:{item.CanonicalTitle}:{item.Relation}:{item.Verdict}:{item.VerdictReason}", StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToArray();
-            ObserveExternalProviderOutcome(providerOutcomes, probe.SearchQuery, interpreted, DateTimeOffset.Now);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             var reachabilityEpisodeCandidate = episodeCandidate ?? 0;
             var reachabilityShowId = normalized.FirstOrDefault(item =>
@@ -655,102 +654,132 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
 #endif
             AddExternalEvidence(interpreted);
             var projectedEvidence = interpreted.ToList();
-            if (searchResults.Any(item => item.Result.Success))
-                SetExternalEvidenceSummaryProjection(probe.Event, SummarizeExternalEvidence(projectedEvidence), DetermineExternalEvidenceAdjustmentKind(projectedEvidence), DetermineExternalEvidenceSupportingVerdictReason(projectedEvidence), DateTimeOffset.Now, projectedEvidence);
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            var expectedRelation = probe.Need.Reason switch
+            // 外部情報 — Record one provider outcome after all authorized identity follow-ups.
+            // A successful alias match must not be persisted as an unresolved search result.
+            try
             {
-                AIrhythmExternalEvidenceNeedReason.LeadingContainerCandidate => GetLeadingContainerExternalEvidenceRelation(probe.ContainerLocalContext),
-                AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker => GetDerivedProgramExternalEvidenceRelation(probe.DerivedRelation),
-                AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix => GetNumericParenthesizedExternalEvidenceRelation(probe.NumericClass),
-                _ => "not_applicable"
-            };
-            var appliedRelations = interpreted
-                .Where(item => item.Relation.StartsWith("candidate:container_work_", StringComparison.OrdinalIgnoreCase)
-                    || item.Relation.StartsWith("candidate:numeric_", StringComparison.OrdinalIgnoreCase)
-                    || item.Relation.StartsWith("related:", StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            var relationSample = appliedRelations.FirstOrDefault();
-            var evidenceSummary = SummarizeExternalEvidence(interpreted);
-            WriteDeveloperLog($"external evidence interpretation query={probe.Query} searchQuery={probe.SearchQuery} reason={probe.Need.Reason} input={normalized.Length} output={interpreted.Length} containerEvidence={probe.ContainerLocalContext.EvidenceLevel} derivedRelation={probe.DerivedRelation} numericRelationClass={probe.NumericClass} relation={expectedRelation} relationApplied={appliedRelations.Length} relationSampleEntity={relationSample?.EntityId ?? string.Empty} relationSampleTitle={relationSample?.CanonicalTitle ?? string.Empty} relationSampleValue={relationSample?.Relation ?? string.Empty} verdicts=[{string.Join(",", interpreted.GroupBy(item => item.Verdict).OrderBy(group => group.Key).Select(group => $"{group.Key}:{group.Count()}"))}] verdictReasons=[{string.Join(",", interpreted.GroupBy(item => item.VerdictReason).OrderBy(group => group.Key).Select(group => $"{group.Key}:{group.Count()}"))}] verdictSample={relationSample?.Verdict.ToString() ?? string.Empty} verdictReasonSample={relationSample?.VerdictReason.ToString() ?? string.Empty} evidenceSummary={evidenceSummary.Status} summaryTotal={evidenceSummary.Total} summarySupported={evidenceSummary.Supported} summaryUnresolved={evidenceSummary.Unresolved} summaryConflicting={evidenceSummary.Conflicting} identityRewrite=False scoreRewrite=False");
+                if (searchResults.Any(item => item.Result.Success))
+                    SetExternalEvidenceSummaryProjection(probe.Event, SummarizeExternalEvidence(projectedEvidence), DetermineExternalEvidenceAdjustmentKind(projectedEvidence), DetermineExternalEvidenceSupportingVerdictReason(projectedEvidence), DateTimeOffset.Now, projectedEvidence);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var expectedRelation = probe.Need.Reason switch
+                {
+                    AIrhythmExternalEvidenceNeedReason.LeadingContainerCandidate => GetLeadingContainerExternalEvidenceRelation(probe.ContainerLocalContext),
+                    AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker => GetDerivedProgramExternalEvidenceRelation(probe.DerivedRelation),
+                    AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix => GetNumericParenthesizedExternalEvidenceRelation(probe.NumericClass),
+                    _ => "not_applicable"
+                };
+                var appliedRelations = interpreted
+                    .Where(item => item.Relation.StartsWith("candidate:container_work_", StringComparison.OrdinalIgnoreCase)
+                        || item.Relation.StartsWith("candidate:numeric_", StringComparison.OrdinalIgnoreCase)
+                        || item.Relation.StartsWith("related:", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                var relationSample = appliedRelations.FirstOrDefault();
+                var evidenceSummary = SummarizeExternalEvidence(interpreted);
+                WriteDeveloperLog($"external evidence interpretation query={probe.Query} searchQuery={probe.SearchQuery} reason={probe.Need.Reason} input={normalized.Length} output={interpreted.Length} containerEvidence={probe.ContainerLocalContext.EvidenceLevel} derivedRelation={probe.DerivedRelation} numericRelationClass={probe.NumericClass} relation={expectedRelation} relationApplied={appliedRelations.Length} relationSampleEntity={relationSample?.EntityId ?? string.Empty} relationSampleTitle={relationSample?.CanonicalTitle ?? string.Empty} relationSampleValue={relationSample?.Relation ?? string.Empty} verdicts=[{string.Join(",", interpreted.GroupBy(item => item.Verdict).OrderBy(group => group.Key).Select(group => $"{group.Key}:{group.Count()}"))}] verdictReasons=[{string.Join(",", interpreted.GroupBy(item => item.VerdictReason).OrderBy(group => group.Key).Select(group => $"{group.Key}:{group.Count()}"))}] verdictSample={relationSample?.Verdict.ToString() ?? string.Empty} verdictReasonSample={relationSample?.VerdictReason.ToString() ?? string.Empty} evidenceSummary={evidenceSummary.Status} summaryTotal={evidenceSummary.Total} summarySupported={evidenceSummary.Supported} summaryUnresolved={evidenceSummary.Unresolved} summaryConflicting={evidenceSummary.Conflicting} identityRewrite=False scoreRewrite=False");
 #endif
 
-            var tvMazeNormalized = normalized
-                .Where(item => string.Equals(item.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            if (tvMazeNormalized.Length == 0)
-                continue;
+                var tvMazeNormalized = normalized
+                    .Where(item => string.Equals(item.ProviderId, AIrhythmExternalLookupAdapter.TvMazeProviderId, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (tvMazeNormalized.Length == 0)
+                    continue;
 
-            var showId = tvMazeNormalized.FirstOrDefault(item => string.Equals(item.MediaType, "tv", StringComparison.OrdinalIgnoreCase))?.EntityId;
-            var searchNeedsIdentityFollowup = interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Unresolved)
-                && !interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Supported)
-                && !interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Conflicting)
-                && !string.IsNullOrWhiteSpace(showId);
-            if (tvMazeAvailableForRefresh
-                && providerRefresh.TvMaze.IsOpen
-                && searchNeedsIdentityFollowup
-                && AIrhythmExternalLookupAdapter.Supports(capability, AIrhythmExternalLookupAdapter.TvMazeProviderId, "GetAliases"))
-            {
-                var aliasesResult = await AIrhythmExternalLookupAdapter.GetTvMazeAliasesAsync(providerRefresh.TvMaze, context, capability, showId!, cancellationToken).ConfigureAwait(false);
-                var aliasEvidence = AIrhythmExternalLookupAdapter.Normalize(aliasesResult, probe.Query).Take(24).ToArray();
-                var interpretedAliasEvidence = InterpretExternalEvidence(
-                    aliasEvidence,
+                // 外部情報 — Anchor follow-ups to a specific show. Do not borrow an episode or alias
+                // from the first search result when a different candidate matched the requested work.
+                var verifiedShow = interpreted.FirstOrDefault(item =>
+                    string.Equals(item.MediaType, "tv", StringComparison.OrdinalIgnoreCase)
+                    && item.Verdict == AIrhythmExternalEvidenceVerdict.Supported
+                    && item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch);
+                var candidateShow = verifiedShow ?? tvMazeNormalized.FirstOrDefault(item =>
+                    string.Equals(item.MediaType, "tv", StringComparison.OrdinalIgnoreCase));
+                var showId = candidateShow?.EntityId;
+                var verifiedShowId = verifiedShow?.EntityId ?? string.Empty;
+                var searchNeedsIdentityFollowup = interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Unresolved)
+                    && !interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Supported)
+                    && !interpreted.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Conflicting)
+                    && !string.IsNullOrWhiteSpace(showId);
+                if (tvMazeAvailableForRefresh
+                    && providerRefresh.TvMaze.IsOpen
+                    && searchNeedsIdentityFollowup
+                    && AIrhythmExternalLookupAdapter.Supports(capability, AIrhythmExternalLookupAdapter.TvMazeProviderId, "GetAliases"))
+                {
+                    var aliasesResult = await AIrhythmExternalLookupAdapter.GetTvMazeAliasesAsync(providerRefresh.TvMaze, context, capability, showId!, cancellationToken).ConfigureAwait(false);
+                    var aliasEvidence = AIrhythmExternalLookupAdapter.Normalize(aliasesResult, probe.SearchQuery, showId!).Take(24).ToArray();
+                    var interpretedAliasEvidence = InterpretExternalEvidence(
+                        aliasEvidence,
+                        probe.Need.Reason,
+                        probe.ContainerParts,
+                        probe.ContainerLocalContext,
+                        probe.DerivedRelation,
+                        probe.NumericClass,
+                        probe.SearchQuery,
+                        probe.NumericContext.Value);
+                    // 外部情報 — An alias has meaning only for the show ID requested above.
+                    // Canonical identity comes from that exact search candidate, not the alias response.
+                    interpretedAliasEvidence = interpretedAliasEvidence.Select(item => item with
+                    {
+                        CanonicalTitle = candidateShow?.CanonicalTitle ?? string.Empty
+                    }).ToArray();
+                    if (interpretedAliasEvidence.Any(item =>
+                        item.Verdict == AIrhythmExternalEvidenceVerdict.Supported
+                        && string.Equals(item.EntityId, showId, StringComparison.Ordinal)))
+                        verifiedShowId = showId!;
+                    AddExternalEvidence(interpretedAliasEvidence);
+                    if (aliasesResult.Success)
+                    {
+                        projectedEvidence.AddRange(interpretedAliasEvidence);
+                        SetExternalEvidenceSummaryProjection(probe.Event, SummarizeExternalEvidence(projectedEvidence), DetermineExternalEvidenceAdjustmentKind(projectedEvidence), DetermineExternalEvidenceSupportingVerdictReason(projectedEvidence), DateTimeOffset.Now, projectedEvidence);
+                    }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    var aliasSummary = SummarizeExternalEvidence(interpretedAliasEvidence);
+                    WriteDeveloperLog($"external alias followup query={probe.Query} searchQuery={probe.SearchQuery} showId={showId} result={aliasesResult.Code} evidence={interpretedAliasEvidence.Length} summary={aliasSummary.Status} supported={aliasSummary.Supported} unresolved={aliasSummary.Unresolved} conflicting={aliasSummary.Conflicting} criteriaUnchanged=True scoreRewrite=False orderingRewrite=False");
+                    AddExternalLookupTrace(probe.Event.Title ?? string.Empty, probe.Query, aliasesResult, interpretedAliasEvidence);
+                    LogExternalLookupResult(aliasesResult.ProviderId, aliasesResult.Operation, aliasesResult.Code, interpretedAliasEvidence.Length, localFallback: !aliasesResult.Success);
+#endif
+                }
+
+                if (!tvMazeAvailableForRefresh || !providerRefresh.TvMaze.IsOpen || episodeCandidate is not > 0
+                    || string.IsNullOrWhiteSpace(verifiedShowId)
+                    || !AIrhythmExternalLookupAdapter.Supports(capability, AIrhythmExternalLookupAdapter.TvMazeProviderId, "GetEpisodes"))
+                    continue;
+
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                episodeFollowupExecutedCount++;
+#endif
+                var episodesResult = await AIrhythmExternalLookupAdapter.GetTvMazeEpisodesAsync(providerRefresh.TvMaze, context, capability, verifiedShowId, cancellationToken).ConfigureAwait(false);
+                var episodeEvidence = AIrhythmExternalLookupAdapter.Normalize(episodesResult, probe.Query, verifiedShowId)
+                    .Where(item => item.Episode == episodeCandidate)
+                    .Take(8)
+                    .ToArray();
+                var interpretedEpisodeEvidence = InterpretExternalEvidence(
+                    episodeEvidence,
                     probe.Need.Reason,
                     probe.ContainerParts,
                     probe.ContainerLocalContext,
                     probe.DerivedRelation,
                     probe.NumericClass,
                     probe.Query,
-                    probe.NumericContext.Value);
-                AddExternalEvidence(interpretedAliasEvidence);
-                if (aliasesResult.Success)
+                    probe.NumericContext.Value,
+                    verifiedShowId);
+                AddExternalEvidence(interpretedEpisodeEvidence);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                if (interpretedEpisodeEvidence.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Supported))
+                    episodeFollowupSupportedCount++;
+#endif
+                if (episodesResult.Success)
                 {
-                    projectedEvidence.AddRange(interpretedAliasEvidence);
+                    projectedEvidence.AddRange(interpretedEpisodeEvidence);
                     SetExternalEvidenceSummaryProjection(probe.Event, SummarizeExternalEvidence(projectedEvidence), DetermineExternalEvidenceAdjustmentKind(projectedEvidence), DetermineExternalEvidenceSupportingVerdictReason(projectedEvidence), DateTimeOffset.Now, projectedEvidence);
                 }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                var aliasSummary = SummarizeExternalEvidence(interpretedAliasEvidence);
-                WriteDeveloperLog($"external alias followup query={probe.Query} searchQuery={probe.SearchQuery} showId={showId} result={aliasesResult.Code} evidence={interpretedAliasEvidence.Length} summary={aliasSummary.Status} supported={aliasSummary.Supported} unresolved={aliasSummary.Unresolved} conflicting={aliasSummary.Conflicting} criteriaUnchanged=True scoreRewrite=False orderingRewrite=False");
-                AddExternalLookupTrace(probe.Event.Title ?? string.Empty, probe.Query, aliasesResult, interpretedAliasEvidence);
-                LogExternalLookupResult(aliasesResult.ProviderId, aliasesResult.Operation, aliasesResult.Code, interpretedAliasEvidence.Length, localFallback: !aliasesResult.Success);
+                AddExternalLookupTrace(probe.Event.Title ?? string.Empty, probe.Query, episodesResult, interpretedEpisodeEvidence);
+                LogExternalLookupResult(episodesResult.ProviderId, episodesResult.Operation, episodesResult.Code, interpretedEpisodeEvidence.Length, localFallback: !episodesResult.Success);
 #endif
             }
-
-            if (!tvMazeAvailableForRefresh || !providerRefresh.TvMaze.IsOpen || episodeCandidate is not > 0 || string.IsNullOrWhiteSpace(showId)
-                || !AIrhythmExternalLookupAdapter.Supports(capability, AIrhythmExternalLookupAdapter.TvMazeProviderId, "GetEpisodes"))
-                continue;
-
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            episodeFollowupExecutedCount++;
-#endif
-            var episodesResult = await AIrhythmExternalLookupAdapter.GetTvMazeEpisodesAsync(providerRefresh.TvMaze, context, capability, showId, cancellationToken).ConfigureAwait(false);
-            var episodeEvidence = AIrhythmExternalLookupAdapter.Normalize(episodesResult, probe.Query)
-                .Where(item => item.Episode == episodeCandidate)
-                .Take(8)
-                .ToArray();
-            var interpretedEpisodeEvidence = InterpretExternalEvidence(
-                episodeEvidence,
-                probe.Need.Reason,
-                probe.ContainerParts,
-                probe.ContainerLocalContext,
-                probe.DerivedRelation,
-                probe.NumericClass,
-                probe.Query,
-                probe.NumericContext.Value);
-            AddExternalEvidence(interpretedEpisodeEvidence);
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            if (interpretedEpisodeEvidence.Any(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Supported))
-                episodeFollowupSupportedCount++;
-#endif
-            if (episodesResult.Success)
+            finally
             {
-                projectedEvidence.AddRange(interpretedEpisodeEvidence);
-                SetExternalEvidenceSummaryProjection(probe.Event, SummarizeExternalEvidence(projectedEvidence), DetermineExternalEvidenceAdjustmentKind(projectedEvidence), DetermineExternalEvidenceSupportingVerdictReason(projectedEvidence), DateTimeOffset.Now, projectedEvidence);
+                ObserveExternalProviderOutcome(providerOutcomes, probe.SearchQuery, projectedEvidence, DateTimeOffset.Now);
             }
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            AddExternalLookupTrace(probe.Event.Title ?? string.Empty, probe.Query, episodesResult, interpretedEpisodeEvidence);
-            LogExternalLookupResult(episodesResult.ProviderId, episodesResult.Operation, episodesResult.Code, interpretedEpisodeEvidence.Length, localFallback: !episodesResult.Success);
-#endif
         }
         if (dailyExternalRefreshClaimed)
             PersistExternalProviderOutcomes(context, providerOutcomes);

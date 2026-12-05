@@ -6,11 +6,13 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmRuntimeSnapshot snapshot,
         AIrhythmEvidenceIdentityContext identityContext)
     {
+        var identityFingerprint = BuildEvidenceIdentityFingerprint(identityContext);
         lock (ScoreResultCacheGate)
         {
             var externalEvidenceGeneration = AIrhythmDataState.GetExternalEvidenceGeneration();
             if (ReferenceEquals(CachedScoreSnapshot, snapshot)
                 && CachedScoreExternalEvidenceGeneration == externalEvidenceGeneration
+                && string.Equals(CachedScoreIdentityFingerprint, identityFingerprint, StringComparison.Ordinal)
                 && CachedScoreRecommendations is not null)
             {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -32,12 +34,14 @@ internal static partial class AIrhythmRecommendationEngine
             {
                 CachedScoreSnapshot = snapshot;
                 CachedScoreExternalEvidenceGeneration = completedGeneration;
+                CachedScoreIdentityFingerprint = identityFingerprint;
                 CachedScoreRecommendations = scored;
             }
             else
             {
                 CachedScoreSnapshot = null;
                 CachedScoreExternalEvidenceGeneration = -1;
+                CachedScoreIdentityFingerprint = string.Empty;
                 CachedScoreRecommendations = null;
                 CachedCalibrationCandidates = new();
             }
@@ -184,6 +188,8 @@ internal static partial class AIrhythmRecommendationEngine
     private static long _contributorExplicitVoiceCredits;
     private static long _contributorColonCredits;
     private static long _contributorRolePairs;
+    private static long _contributorRoleSectionGroups;
+    private static long _contributorRoleSectionResolvedPersons;
     private static long _contributorDeferredMultipleChunks;
     private static long _contributorDeferredMixedScript;
     private static long _contributorDeferredInvalidLength;
@@ -214,7 +220,7 @@ internal static partial class AIrhythmRecommendationEngine
 
     internal static void LogContributorExtractionDiagnostics()
     {
-        AIrhythmDataState.WriteDeveloperLog($"USER_MODEL_CONTRIBUTOR_EXTRACTION_DIAGNOSTIC rolePairs={System.Threading.Interlocked.Read(ref _contributorRolePairs)} rawTokens={System.Threading.Interlocked.Read(ref _contributorParsedPairs)} acceptedTokens={System.Threading.Interlocked.Read(ref _contributorAcceptedTokens)} deferredTokens={System.Threading.Interlocked.Read(ref _contributorRejectedTokens)} deferredMultipleChunks={System.Threading.Interlocked.Read(ref _contributorDeferredMultipleChunks)} deferredMixedScript={System.Threading.Interlocked.Read(ref _contributorDeferredMixedScript)} deferredInvalidLength={System.Threading.Interlocked.Read(ref _contributorDeferredInvalidLength)} deferredNonEntity={System.Threading.Interlocked.Read(ref _contributorDeferredNonEntity)} explicitSeparatorGroups={System.Threading.Interlocked.Read(ref _contributorExplicitSeparatorGroups)} explicitSeparatorPersons={System.Threading.Interlocked.Read(ref _contributorExplicitSeparatorPersons)} explicitVoiceCredits={System.Threading.Interlocked.Read(ref _contributorExplicitVoiceCredits)} colonCredits={System.Threading.Interlocked.Read(ref _contributorColonCredits)} unit=parser_invocations cumulativeSincePluginLoad=True storageMutation=False scoreMutation=False");
+        AIrhythmDataState.WriteDeveloperLog($"USER_MODEL_CONTRIBUTOR_EXTRACTION_DIAGNOSTIC rolePairs={System.Threading.Interlocked.Read(ref _contributorRolePairs)} rawTokens={System.Threading.Interlocked.Read(ref _contributorParsedPairs)} acceptedTokens={System.Threading.Interlocked.Read(ref _contributorAcceptedTokens)} deferredTokens={System.Threading.Interlocked.Read(ref _contributorRejectedTokens)} deferredMultipleChunks={System.Threading.Interlocked.Read(ref _contributorDeferredMultipleChunks)} deferredMixedScript={System.Threading.Interlocked.Read(ref _contributorDeferredMixedScript)} deferredInvalidLength={System.Threading.Interlocked.Read(ref _contributorDeferredInvalidLength)} deferredNonEntity={System.Threading.Interlocked.Read(ref _contributorDeferredNonEntity)} explicitSeparatorGroups={System.Threading.Interlocked.Read(ref _contributorExplicitSeparatorGroups)} explicitSeparatorPersons={System.Threading.Interlocked.Read(ref _contributorExplicitSeparatorPersons)} explicitVoiceCredits={System.Threading.Interlocked.Read(ref _contributorExplicitVoiceCredits)} colonCredits={System.Threading.Interlocked.Read(ref _contributorColonCredits)} roleSectionGroups={System.Threading.Interlocked.Read(ref _contributorRoleSectionGroups)} roleSectionResolvedPersons={System.Threading.Interlocked.Read(ref _contributorRoleSectionResolvedPersons)} unit=parser_invocations cumulativeSincePluginLoad=True storageMutation=False scoreMutation=False");
         lock (ContributorDeferredSamplesGate)
         {
             foreach (var reason in ContributorDeferredSamples.Keys.OrderBy(x => x, StringComparer.Ordinal))
@@ -291,24 +297,12 @@ internal static partial class AIrhythmRecommendationEngine
 
     private static string NormalizeContributorMetadataValue(string role, string raw)
     {
-        var value = (raw ?? string.Empty).Trim();
-        // A single 【character】performer pair has the same unambiguous boundary as the
-        // multiple-pair grammar. Extract only the explicitly delimited performer; never compact
-        // character and performer into a fused person. A known *different* staff role is not cast.
-        if ((role is "cast" or "voice") && value.StartsWith('【'))
-        {
-            var labelledCredit = Regex.Match(value,
-                @"^【\s*(?<label>[^【】\r\n]{1,40})\s*】\s*(?<person>[^【】\r\n]{2,80})$",
-                RegexOptions.CultureInvariant);
-            if (labelledCredit.Success)
-            {
-                var label = labelledCredit.Groups["label"].Value.Trim();
-                if (ContributorRoleMap.TryGetValue(label, out var labelledRole)
-                    && labelledRole != role)
-                    return string.Empty;
-                value = labelledCredit.Groups["person"].Value.Trim();
-            }
-        }
+        // A single shared source policy interprets bracketed role labels and normalizes
+        // Unicode width (including full-width spaces) before any multi-chunk name decision.
+        // Never infer a split across people or change persisted contributor keys.
+        var normalizedSource = AIrhythmText.NormalizeContributorCreditSource(role, raw);
+        if (normalizedSource is null) return string.Empty;
+        var value = normalizedSource;
         // 作品識別 — A parenthesized, explicitly labelled voice credit carries reliable person identity. Resolve
         // that label before removing trailing parentheses; otherwise the character name survives and is
         // incorrectly learned as the performer.
@@ -325,18 +319,8 @@ internal static partial class AIrhythmRecommendationEngine
                 value = voiceCredit.Groups["person"].Value.Trim();
             }
         }
-        // 処理条件 — A broadcaster may nest an explicit commentator/credit label in a cast field, followed by a
-        // biographical parenthesis. This is structural metadata, not a second person's name. Only accept a
-        // single, bracket-labelled name; any unmarked multi-person remainder continues through the conservative
-        // gate.
-        if ((role is "cast" or "voice" or "host" or "guest" or "commentator") && value.StartsWith('【'))
-        {
-            var nestedRole = Regex.Match(value,
-                @"^【\s*(?:センター解説|解説|実況|司会|MC|ＭＣ|キャスター|気象キャスター|出演|出演者|声の出演)\s*】\s*(?<person>[^【】\r\n]+)$",
-                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-            if (nestedRole.Success)
-                value = nestedRole.Groups["person"].Value.Trim();
-        }
+        // Role-headed metadata is already normalized by the shared contributor
+        // source parser; do not maintain a second list of role names here.
         // 処理条件 — Biographical explanations are metadata only when they form ONE balanced trailing parenthesis
         // after a nonempty credit. A multi-person line such as "A（経歴）・B（経歴）" remains ambiguous and is never
         // guessed here.
@@ -349,6 +333,19 @@ internal static partial class AIrhythmRecommendationEngine
         // "音楽：音楽：山田太郎". Strip only known role labels.
         for (var i = 0; i < 2 && ContributorNestedRolePrefixRegex.IsMatch(value); i++)
             value = ContributorNestedRolePrefixRegex.Replace(value, string.Empty, 1).Trim();
+        // Resolve a bounded character:performer boundary BEFORE rejecting mixed
+        // scripts. A plain colon is not permission to take an arbitrary last token.
+        if ((role is "cast" or "voice") && (value.Contains(':') || value.Contains('：')))
+        {
+            if (!AIrhythmText.TryResolveExplicitContributorCredit(role, value,
+                    out var resolvedRole, out var resolvedPerson)
+                || resolvedRole != role || resolvedPerson is null)
+                return string.Empty;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            System.Threading.Interlocked.Increment(ref _contributorColonCredits);
+#endif
+            value = resolvedPerson;
+        }
 
         // 保存・読込 — The host supplies text, not structured contributor identities. Whitespace between independent
         // text chunks is not evidence that those chunks name ONE contributor. Reject ambiguous multi-chunk
@@ -358,10 +355,9 @@ internal static partial class AIrhythmRecommendationEngine
         // multiple contributors. Retain the entity as a single identity. This is deliberately Latin-only:
         // Japanese names and mixed-script text still require an explicit source-level boundary instead of a
         // guessed split.
-        var explicitLatinFullName = value.Contains(' ') && Regex.IsMatch(value,
-            @"^[A-Za-z][A-Za-z'’.-]*(?:[ ]+[A-Za-z][A-Za-z'’.-]*){1,3}$",
-            RegexOptions.CultureInvariant);
-        if (!explicitLatinFullName && !value.Contains(':') && !value.Contains('：')
+        var explicitLatinFullName = AIrhythmText.IsExplicitLatinFullName(value);
+        if (!explicitLatinFullName && AIrhythmText.CanonicalDelimitedMiddleInitial(value) is null
+            && !value.Contains(':') && !value.Contains('：')
             && Regex.IsMatch(value, @"\S+[\s　]+\S+", RegexOptions.CultureInvariant))
         {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -371,31 +367,15 @@ internal static partial class AIrhythmRecommendationEngine
             return string.Empty;
         }
 
-        // 作品識別 — Multiple scripts run together without a separator are ambiguous (e.g. a Japanese credit
-        // followed immediately by a Latin credit). Never infer identity boundaries. A single script transition
-        // can be a legitimate person's name, so only reject Japanese -> Latin -> Japanese sequences with no
-        // structural separator.
-        if (Regex.IsMatch(value, @"[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}][A-Za-z][A-Za-z .'-]*[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]", RegexOptions.CultureInvariant))
+        // The same shared boundary handles source-level extraction and saved scoring evidence.
+        // An explicitly separated initial is one identity; a fused mixed-script credit is not.
+        if (AIrhythmText.HasAmbiguousContributorBoundary(value))
         {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             System.Threading.Interlocked.Increment(ref _contributorDeferredMixedScript);
             CaptureContributorDeferredSample("mixed_script", role, raw);
 #endif
             return string.Empty;
-        }
-
-        // 処理条件 — Cast/voice metadata often uses "役名：演者". A contributor axis must learn the person, not a
-        // concatenated character+person token, so prefer the final labeled segment.
-        if ((role == "cast" || role == "voice") && (value.Contains(':') || value.Contains('：')))
-        {
-            var segments = value.Split(new[] { ':', '：' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (segments.Length >= 2)
-            {
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                System.Threading.Interlocked.Increment(ref _contributorColonCredits);
-#endif
-                value = segments[^1];
-            }
         }
 
         value = ContributorTrailingNoteRegex.Replace(value.Trim(), string.Empty).Trim();
@@ -555,38 +535,94 @@ internal static partial class AIrhythmRecommendationEngine
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             System.Threading.Interlocked.Increment(ref _contributorRolePairs);
 #endif
-            // 文字列解析 — No separator means Regex.Split would return the original single value; avoid allocating a
-            // Regex runner and match objects in that common case.
             var rawValue = match.Groups["value"].Value;
-            var rawGroups = rawValue.AsSpan().IndexOfAny("、,，/／＆&".AsSpan()) < 0
-                ? new[] { rawValue }
-                : ContributorNameSplitRegex.Split(rawValue);
-            foreach (var rawGroup in rawGroups)
-            foreach (var raw in ContributorExplicitlyDelimitedParts(role, rawGroup))
+            // The role sections are source-level evidence. Resolve each headed
+            // segment before generic comma splitting and ambiguous-name checks.
+            // Every accepted member reaches the exact same metadata/scoring gate.
+            if (AIrhythmText.TryResolveExplicitContributorRoleSections(role, rawValue,
+                    out var headedPeople))
             {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                System.Threading.Interlocked.Increment(ref _contributorParsedPairs);
+                System.Threading.Interlocked.Increment(ref _contributorRoleSectionGroups);
+                System.Threading.Interlocked.Add(ref _contributorRoleSectionResolvedPersons, headedPeople.Count);
 #endif
-                var value = NormalizeContributorMetadataValue(role, raw);
-                if (value.Length == 0)
+                foreach (var (headRole, headPerson) in headedPeople)
+                {
+                    AddResolvedContributor(headRole, headPerson);
+                    if (result is { Count: >= 24 }) return result;
+                }
+                continue;
+            }
+            var parsedRole = role;
+            if (AIrhythmText.TryResolveExplicitContributorGroup(role, rawValue,
+                    out var groupRole, out var groupMembers))
+            {
+                if (groupMembers is null)
                 {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                    System.Threading.Interlocked.Increment(ref _contributorRejectedTokens);
+                    System.Threading.Interlocked.Increment(ref _contributorDeferredNonEntity);
+                    CaptureContributorDeferredSample("unresolved_explicit_group", role, rawValue);
 #endif
                     continue;
                 }
+                parsedRole = groupRole;
+                rawValue = groupMembers;
+            }
+            // Preserve punctuation inside explicitly quoted song titles.
+            var hasWholeExplicitCredit = AIrhythmText.TryResolveExplicitContributorCredit(parsedRole, rawValue, out _, out _);
+            var rawGroups = hasWholeExplicitCredit || rawValue.AsSpan().IndexOfAny("、,，/／＆&".AsSpan()) < 0
+                ? new[] { rawValue }
+                : ContributorNameSplitRegex.Split(rawValue);
+            foreach (var rawGroup in rawGroups)
+            foreach (var raw in ContributorExplicitlyDelimitedParts(parsedRole, rawGroup))
+            {
+                var creditedRole = parsedRole;
+                var creditedSource = raw;
+                if (AIrhythmText.TryResolveExplicitContributorCredit(parsedRole, raw,
+                        out var resolvedRole, out var resolvedPerson))
+                {
+                    if (resolvedPerson is null)
+                    {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                System.Threading.Interlocked.Increment(ref _contributorAcceptedTokens);
+                        System.Threading.Interlocked.Increment(ref _contributorDeferredNonEntity);
+                        CaptureContributorDeferredSample("unresolved_explicit_credit", role, raw);
 #endif
-                var key = ContributorRoleKey(role, value);
-                if (key.Length == 0) continue;
-                result ??= new List<string>(16);
-                if (!result.Contains(key, StringComparer.OrdinalIgnoreCase))
-                    result.Add(key);
-                if (result.Count >= 24) return result;
+                        continue;
+                    }
+                    creditedRole = resolvedRole;
+                    creditedSource = resolvedPerson;
+                }
+                AddResolvedContributor(creditedRole, creditedSource);
+                if (result is { Count: >= 24 }) return result;
             }
         }
         return result is null ? Array.Empty<string>() : result;
+
+        // The ONLY admission path for new contributor keys. It is shared by
+        // headed multi-role sections, single credit structures and ordinary EPG
+        // fields. Previously saved identities are neither rewritten nor removed.
+        void AddResolvedContributor(string creditedRole, string creditedSource)
+        {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            System.Threading.Interlocked.Increment(ref _contributorParsedPairs);
+#endif
+            var value = NormalizeContributorMetadataValue(creditedRole, creditedSource);
+            if (value.Length == 0)
+            {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                System.Threading.Interlocked.Increment(ref _contributorRejectedTokens);
+#endif
+                return;
+            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            System.Threading.Interlocked.Increment(ref _contributorAcceptedTokens);
+#endif
+            var key = ContributorRoleKey(creditedRole, value);
+            if (key.Length == 0) return;
+            result ??= new List<string>(16);
+            if (!result.Contains(key, StringComparer.OrdinalIgnoreCase))
+                result.Add(key);
+        }
     }
 
     private static bool RuleServiceAllowed(TvAirKeywordRuleDto rule, TvAirProgramEventDto eventRow)

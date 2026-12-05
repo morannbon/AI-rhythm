@@ -1026,6 +1026,12 @@ internal static partial class AIrhythmDataState
         var updatedMonths = new HashSet<string>(StringComparer.Ordinal);
         lock (Gate) updatedMonths.UnionWith(_recoveryDirtyMonths);
         var added = 0;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        // Per-programme evidence is emitted only for new defective attempts and
+        // only AFTER the authoritative month has passed readback verification.
+        var newlyAddedAttempts = new List<AIrhythmRecoveryAttempt>();
+        var verifiedWriteMonths = new HashSet<string>(StringComparer.Ordinal);
+#endif
         // 推薦・学習 — Durable success-quality facts and still-visible unsuccessful Host records. Never write
         // failed/cancelled attempts into positive preference evidence. Do not filter factual recovery by
         // reservation-origin eligibility: that restriction applies to learning, not to repair evidence.
@@ -1122,6 +1128,9 @@ internal static partial class AIrhythmDataState
                 bucket.Add(identity, row);
                 updatedMonths.Add(rowMonth);
                 added++;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                newlyAddedAttempts.Add(row);
+#endif
             }
         }
         var verified = 0;
@@ -1213,6 +1222,9 @@ internal static partial class AIrhythmDataState
                     RecoveryMonthSourceRevisions[month] = checkedValue.Value.Revision;
                 }
                 verified++;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                verifiedWriteMonths.Add(month);
+#endif
                 lock (Gate) _recoveryDirtyMonths.Remove(month);
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -1246,6 +1258,11 @@ internal static partial class AIrhythmDataState
             }
         }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        foreach (var row in newlyAddedAttempts)
+        {
+            var month = row.Start.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+            WriteDeveloperLog($"RECOVERY_JOURNAL_ENTRY station={row.ServiceName} programme={row.ProgramTitle} scheduled={row.ScheduledStartTime:yyyy-MM-dd HH:mm} result={(verifiedWriteMonths.Contains(month) ? "VERIFIED_MONTH_READBACK" : "PENDING_RETRY")} source=finalized_recording_quality automaticReservation=False preferenceMutation=False");
+        }
         int total;
         lock (Gate) total = _recoveryLazyIndexed ? _recoveryIndexedTotal + RecoveryAttempts.Values.Count(x => !_verifiedRecoveryLookup.Any(e => string.Equals(e.Identity, x.Identity, StringComparison.OrdinalIgnoreCase))) : RecoveryAttempts.Count;
         if (previouslyPersisted > 0 || added > 0)

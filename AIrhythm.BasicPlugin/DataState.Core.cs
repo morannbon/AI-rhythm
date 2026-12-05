@@ -89,8 +89,8 @@ internal static partial class AIrhythmDataState
     private const string DataResetCutoffStorageKey = "resetCutoff";
     internal const string ExternalLookupRuntimeStorageNamespace = "externalLookupRuntime";
     private const string ExternalManualRefreshDateStorageKey = "lastManualRefreshDate";
-    private const string ExternalProviderOutcomeStorageKey = "providerOutcome-v1";
-    private const int ExternalProviderOutcomeSchemaVersion = 1;
+    private const string ExternalProviderOutcomeStorageKey = "providerOutcome-v2";
+    private const int ExternalProviderOutcomeSchemaVersion = 2;
     private const int ExternalProviderOutcomeLimit = 2048;
     private static DateOnly? _lastManualExternalRefreshDate;
     private static bool _lastManualExternalRefreshDateLoaded;
@@ -156,10 +156,10 @@ internal static partial class AIrhythmDataState
     private const int NormalizationLearnerHypothesisSchemaVersion = 1;
     private const int NormalizationLearnerHypothesisLimit = 12000;
     private const string NormalizationLearnerLongTermStorageKey = "longterm-features-v1";
-    private const int NormalizationLearnerLongTermSchemaVersion = 1;
+    private const int NormalizationLearnerLongTermSchemaVersion = 2;
     private const int NormalizationLearnerLongTermLimit = 12000;
-    private const string NormalizationLearnerExternalStructuralStorageKey = "external-structural-v1";
-    private const int NormalizationLearnerExternalStructuralSchemaVersion = 1;
+    private const string NormalizationLearnerExternalStructuralStorageKey = "external-structural-v2";
+    private const int NormalizationLearnerExternalStructuralSchemaVersion = 2;
     private const int NormalizationLearnerExternalStructuralLimit = 4096;
 
     private sealed record NormalizationLearnerMemoryState(
@@ -265,7 +265,7 @@ internal static partial class AIrhythmDataState
     private const string NormalizationPromotionStorageNamespace = "normalizationPromotion";
     private const string NormalizationPromotionStorageKey = "state-v1";
     private const int NormalizationPromotionSchemaVersion = 1;
-    private const string NormalizationPromotionLogicVersion = "normalization_promotion_v1_strict_consensus";
+    private const string NormalizationPromotionLogicVersion = "normalization_promotion_v3_independent_family_evidence";
 
     public static void Initialize(ITvAirPluginRuntimeContext context)
     {

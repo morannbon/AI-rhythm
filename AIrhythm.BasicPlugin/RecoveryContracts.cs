@@ -240,7 +240,8 @@ internal sealed record AIrhythmNormalizationPromotionSignal(
     string HypothesisKey,
     double Confidence,
     int ObservationDays,
-    int LongTermDays);
+    int LongTermDays,
+    bool IndependentFamilyEvidence = false);
 
 internal sealed record AIrhythmNormalizationPromotionEntry(
     string AliasKey,
@@ -249,7 +250,8 @@ internal sealed record AIrhythmNormalizationPromotionEntry(
     double Confidence,
     int ObservationDays,
     int LongTermDays,
-    DateTimeOffset PromotedAt);
+    DateTimeOffset PromotedAt,
+    bool IndependentFamilyEvidence = false);
 
 internal sealed record AIrhythmNormalizationPromotionState(
     int SchemaVersion,

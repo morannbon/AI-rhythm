@@ -10,7 +10,8 @@ internal static partial class AIrhythmDataState
         AIrhythmDerivedProgramRelation derivedRelation,
         AIrhythmNumericParenthesizedClass numericClass,
         string queryTitle = "",
-        int numericValue = 0)
+        int numericValue = 0,
+        string verifiedParentShowId = "")
     {
         if (evidence.Count == 0)
             return Array.Empty<AIrhythmExternalEvidence>();
@@ -27,7 +28,7 @@ internal static partial class AIrhythmDataState
         return evidence
             .Select(item =>
             {
-                var verdict = EvaluateExternalEvidenceVerdict(item, reason, queryTitle, numericValue);
+                var verdict = EvaluateExternalEvidenceVerdict(item, reason, queryTitle, numericValue, verifiedParentShowId);
                 return item with
                 {
                     Relation = string.IsNullOrWhiteSpace(relation) ? item.Relation : relation,
@@ -42,10 +43,14 @@ internal static partial class AIrhythmDataState
         AIrhythmExternalEvidence evidence,
         AIrhythmExternalEvidenceNeedReason reason,
         string queryTitle,
-        int numericValue)
+        int numericValue,
+        string verifiedParentShowId)
     {
         if (reason == AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix
             && numericValue > 0
+            && string.Equals(evidence.MediaType, "episode", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(verifiedParentShowId)
+            && string.Equals(evidence.ParentShowId, verifiedParentShowId, StringComparison.Ordinal)
             && evidence.Episode is int externalEpisode
             && externalEpisode > 0)
         {
@@ -54,23 +59,18 @@ internal static partial class AIrhythmDataState
                 : (AIrhythmExternalEvidenceVerdict.Conflicting, AIrhythmExternalEvidenceVerdictReason.EpisodeNumberConflict);
         }
 
-        if (AIrhythmExternalLookupAdapter.GetTitleSimilarity(queryTitle, evidence.CanonicalTitle) > 0d)
+        // 外部情報 — Only full normalized work-name equality can prove a TVmaze work identity.
+        // Episode titles and provider ranking scores are never independent work evidence.
+        if (string.Equals(evidence.MediaType, "tv", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(evidence.EntityId)
+            && AIrhythmExternalLookupAdapter.GetTitleSimilarity(queryTitle, evidence.CanonicalTitle) == 1d)
             return (AIrhythmExternalEvidenceVerdict.Supported, AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch);
 
-        if (evidence.Aliases.Count > 0
-            && evidence.Aliases.Any(alias => AIrhythmExternalLookupAdapter.GetTitleSimilarity(queryTitle, alias) > 0d))
+        if (string.Equals(evidence.MediaType, "alias", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(evidence.EntityId)
+            && string.Equals(evidence.ParentShowId, evidence.EntityId, StringComparison.Ordinal)
+            && evidence.Aliases.Any(alias => AIrhythmExternalLookupAdapter.GetTitleSimilarity(queryTitle, alias) == 1d))
             return (AIrhythmExternalEvidenceVerdict.Supported, AIrhythmExternalEvidenceVerdictReason.AliasMatch);
-
-        // 外部情報 — Normal user-intent Work lookups have no structural ambiguity relation to justify a looser
-        // provider-confidence verdict. Require an actual canonical-title or alias match.
-        if (reason == AIrhythmExternalEvidenceNeedReason.None)
-            return (AIrhythmExternalEvidenceVerdict.Unresolved, AIrhythmExternalEvidenceVerdictReason.InsufficientEvidence);
-
-        // 外部情報 — Alias follow-up is identity evidence only when an alias actually matches the local query. Never
-        // turn the mere existence of provider aliases into generic ProviderConfidence support.
-        if (!string.Equals(evidence.MediaType, "alias", StringComparison.OrdinalIgnoreCase)
-            && evidence.Confidence >= 0.5d)
-            return (AIrhythmExternalEvidenceVerdict.Supported, AIrhythmExternalEvidenceVerdictReason.ProviderConfidence);
 
         return (AIrhythmExternalEvidenceVerdict.Unresolved, AIrhythmExternalEvidenceVerdictReason.InsufficientEvidence);
     }
@@ -194,7 +194,7 @@ internal static partial class AIrhythmDataState
             AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.None);
         var promo = InterpretExternalEvidence(
             source, AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker, default, default,
-            AIrhythmDerivedProgramRelation.Promo, AIrhythmNumericParenthesizedClass.None);
+            AIrhythmDerivedProgramRelation.Promo, AIrhythmNumericParenthesizedClass.None, "SelfTest Work");
         var preview = InterpretExternalEvidence(
             source, AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker, default, default,
             AIrhythmDerivedProgramRelation.Preview, AIrhythmNumericParenthesizedClass.None);
@@ -204,12 +204,22 @@ internal static partial class AIrhythmDataState
         var numericLikelyYear = InterpretExternalEvidence(
             source, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
             AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.LikelyYear);
+        var episodeSource = new[] { source[0] with
+        {
+            MediaType = "episode", ParentShowId = "selftest:relation", CanonicalTitle = "Unrelated Episode"
+        } };
         var numericLocalSequence = InterpretExternalEvidence(
-            source, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
-            AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.LocalSequence, "SelfTest Work", 7);
+            episodeSource, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
+            AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.LocalSequence,
+            "SelfTest Work", 7, "selftest:relation");
         var numericAmbiguous = InterpretExternalEvidence(
-            source, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
-            AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.Ambiguous, "SelfTest Work", 8);
+            episodeSource, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
+            AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.Ambiguous,
+            "SelfTest Work", 8, "selftest:relation");
+        var numericOtherShow = InterpretExternalEvidence(
+            episodeSource, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix, default, default,
+            AIrhythmDerivedProgramRelation.None, AIrhythmNumericParenthesizedClass.LocalSequence,
+            "SelfTest Work", 7, "different:show");
         var nonAmbiguous = InterpretExternalEvidence(
             source, AIrhythmExternalEvidenceNeedReason.None, parts,
             new AIrhythmLeadingContainerLocalContext(2, 2, AIrhythmLeadingContainerEvidenceLevel.Diversified),
@@ -218,7 +228,8 @@ internal static partial class AIrhythmDataState
         {
             source[0] with
             {
-                EntityId = string.Empty,
+                EntityId = "selftest:relation",
+                ParentShowId = "selftest:relation",
                 CanonicalTitle = string.Empty,
                 Aliases = new[] { "SelfTest Alias" },
                 MediaType = "alias",
@@ -235,6 +246,10 @@ internal static partial class AIrhythmDataState
         var aliasMismatched = InterpretExternalEvidence(
             aliasMismatchEvidence, AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker, default, default,
             AIrhythmDerivedProgramRelation.Promo, AIrhythmNumericParenthesizedClass.None, "SelfTest Alias");
+        var partialTitle = InterpretExternalEvidence(
+            new[] { source[0] with { CanonicalTitle = "SelfTest Work Extra" } },
+            AIrhythmExternalEvidenceNeedReason.DerivedProgramMarker, default, default,
+            AIrhythmDerivedProgramRelation.Promo, AIrhythmNumericParenthesizedClass.None, "SelfTest Work");
 
         var diversifiedRelation = RelationOf(diversified);
         var repeatedRelation = RelationOf(repeated);
@@ -367,7 +382,9 @@ internal static partial class AIrhythmDataState
             && string.Equals(numericAmbiguousRelation, "candidate:numeric_ambiguous", StringComparison.Ordinal)
             && string.Equals(nonAmbiguousRelation, "provider:original", StringComparison.Ordinal)
             && supportedVerdict == nameof(AIrhythmExternalEvidenceVerdict.Supported)
-            && supportedReason == nameof(AIrhythmExternalEvidenceVerdictReason.ProviderConfidence)
+            && supportedReason == nameof(AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch)
+            && VerdictOf(numericOtherShow) == nameof(AIrhythmExternalEvidenceVerdict.Unresolved)
+            && VerdictOf(partialTitle) == nameof(AIrhythmExternalEvidenceVerdict.Unresolved)
             && numericSupportedVerdict == nameof(AIrhythmExternalEvidenceVerdict.Supported)
             && numericSupportedReason == nameof(AIrhythmExternalEvidenceVerdictReason.EpisodeNumberMatch)
             && numericConflictingVerdict == nameof(AIrhythmExternalEvidenceVerdict.Conflicting)
@@ -462,7 +479,6 @@ internal static partial class AIrhythmDataState
         var verdictConflicting = snapshot.Count(item => item.Verdict == AIrhythmExternalEvidenceVerdict.Conflicting);
         var verdictReasonCanonicalTitle = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch);
         var verdictReasonAlias = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.AliasMatch);
-        var verdictReasonProviderConfidence = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.ProviderConfidence);
         var verdictReasonEpisodeMatch = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.EpisodeNumberMatch);
         var verdictReasonEpisodeConflict = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.EpisodeNumberConflict);
         var verdictReasonInsufficient = snapshot.Count(item => item.VerdictReason == AIrhythmExternalEvidenceVerdictReason.InsufficientEvidence);
@@ -482,7 +498,7 @@ internal static partial class AIrhythmDataState
         var projectedAdjustmentKindEpisode = projectionSnapshot.Count(item => item.AdjustmentKind == AIrhythmExternalEvidenceAdjustmentKind.EpisodeSupport);
         var projectedAdjustmentKindRelation = projectionSnapshot.Count(item => item.AdjustmentKind == AIrhythmExternalEvidenceAdjustmentKind.RelationSupport);
 
-        WriteDeveloperLog($"external evidence cache relation phase={phase} total={snapshot.Length} leadingRelations={leading.Length} diversified={diversified} repeated={repeated} unconfirmed={unconfirmed} derivedRelations={derived.Length} promo={promo} preview={preview} recap={recap} numericRelations={numeric.Length} numericLikelyYear={numericLikelyYear} numericLocalSequence={numericLocalSequence} numericAmbiguous={numericAmbiguous} numericUnconfirmed={numericUnconfirmed} verdictSupported={verdictSupported} verdictUnresolved={verdictUnresolved} verdictConflicting={verdictConflicting} verdictReasonCanonicalTitle={verdictReasonCanonicalTitle} verdictReasonAlias={verdictReasonAlias} verdictReasonProviderConfidence={verdictReasonProviderConfidence} verdictReasonEpisodeMatch={verdictReasonEpisodeMatch} verdictReasonEpisodeConflict={verdictReasonEpisodeConflict} verdictReasonInsufficient={verdictReasonInsufficient} verdictReasonNotApplicable={verdictReasonNotApplicable} projectionTotal={projectionSnapshot.Length} projectionNoEvidence={projectedNoEvidence} projectionUnresolved={projectedUnresolved} projectionSupported={projectedSupported} projectionConflicting={projectedConflicting} projectionAdjustmentKindNone={projectedAdjustmentKindNone} projectionAdjustmentKindIdentity={projectedAdjustmentKindIdentity} projectionAdjustmentKindEpisode={projectedAdjustmentKindEpisode} projectionAdjustmentKindRelation={projectedAdjustmentKindRelation} sampleProvider={sample?.ProviderId ?? string.Empty} sampleEntity={sample?.EntityId ?? string.Empty} sampleTitle={sample?.CanonicalTitle ?? string.Empty} sampleRelation={sample?.Relation ?? string.Empty}");
+        WriteDeveloperLog($"external evidence cache relation phase={phase} total={snapshot.Length} leadingRelations={leading.Length} diversified={diversified} repeated={repeated} unconfirmed={unconfirmed} derivedRelations={derived.Length} promo={promo} preview={preview} recap={recap} numericRelations={numeric.Length} numericLikelyYear={numericLikelyYear} numericLocalSequence={numericLocalSequence} numericAmbiguous={numericAmbiguous} numericUnconfirmed={numericUnconfirmed} verdictSupported={verdictSupported} verdictUnresolved={verdictUnresolved} verdictConflicting={verdictConflicting} verdictReasonCanonicalTitle={verdictReasonCanonicalTitle} verdictReasonAlias={verdictReasonAlias} verdictReasonEpisodeMatch={verdictReasonEpisodeMatch} verdictReasonEpisodeConflict={verdictReasonEpisodeConflict} verdictReasonInsufficient={verdictReasonInsufficient} verdictReasonNotApplicable={verdictReasonNotApplicable} projectionTotal={projectionSnapshot.Length} projectionNoEvidence={projectedNoEvidence} projectionUnresolved={projectedUnresolved} projectionSupported={projectedSupported} projectionConflicting={projectedConflicting} projectionAdjustmentKindNone={projectedAdjustmentKindNone} projectionAdjustmentKindIdentity={projectedAdjustmentKindIdentity} projectionAdjustmentKindEpisode={projectedAdjustmentKindEpisode} projectionAdjustmentKindRelation={projectedAdjustmentKindRelation} sampleProvider={sample?.ProviderId ?? string.Empty} sampleEntity={sample?.EntityId ?? string.Empty} sampleTitle={sample?.CanonicalTitle ?? string.Empty} sampleRelation={sample?.Relation ?? string.Empty}");
     }
 
     private static void AddExternalLookupTrace(
@@ -710,8 +726,7 @@ internal static partial class AIrhythmDataState
             return AIrhythmExternalEvidenceAdjustmentKind.EpisodeSupport;
 
         if (supported.Any(item => item.VerdictReason is AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch
-            or AIrhythmExternalEvidenceVerdictReason.AliasMatch
-            or AIrhythmExternalEvidenceVerdictReason.ProviderConfidence))
+            or AIrhythmExternalEvidenceVerdictReason.AliasMatch))
             return AIrhythmExternalEvidenceAdjustmentKind.IdentitySupport;
 
         // 外部情報 — RelationSupport is reserved for a future relation-specific Supported reason. Existing
@@ -731,8 +746,6 @@ internal static partial class AIrhythmDataState
             return AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch;
         if (supportedReasons.Contains(AIrhythmExternalEvidenceVerdictReason.AliasMatch))
             return AIrhythmExternalEvidenceVerdictReason.AliasMatch;
-        if (supportedReasons.Contains(AIrhythmExternalEvidenceVerdictReason.ProviderConfidence))
-            return AIrhythmExternalEvidenceVerdictReason.ProviderConfidence;
         return AIrhythmExternalEvidenceVerdictReason.NotApplicable;
     }
 
@@ -794,7 +807,10 @@ internal static partial class AIrhythmDataState
             if (summary.Status == AIrhythmExternalEvidenceSummaryStatus.Supported && evidence is not null)
             {
                 var supportedTitles = evidence
-                    .Where(x => x.Verdict == AIrhythmExternalEvidenceVerdict.Supported && !string.IsNullOrWhiteSpace(x.CanonicalTitle))
+                    .Where(x => x.Verdict == AIrhythmExternalEvidenceVerdict.Supported
+                        && x.VerdictReason is AIrhythmExternalEvidenceVerdictReason.CanonicalTitleMatch or AIrhythmExternalEvidenceVerdictReason.AliasMatch
+                        && !string.IsNullOrWhiteSpace(x.EntityId)
+                        && !string.IsNullOrWhiteSpace(x.CanonicalTitle))
                     .Select(x => x.CanonicalTitle.Trim())
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
@@ -837,7 +853,7 @@ internal static partial class AIrhythmDataState
         {
             foreach (var item in materialized)
             {
-                var key = $"{item.ProviderId}|{item.EntityId}|{item.Season?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{item.Episode?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{item.CanonicalTitle}";
+                var key = $"{item.ProviderId}|{item.EntityId}|{item.ParentShowId}|{item.MediaType}|{item.Season?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{item.Episode?.ToString(CultureInfo.InvariantCulture) ?? "-"}|{item.CanonicalTitle}|{string.Join(",", item.Aliases)}";
                 ExternalEvidenceCache[key] = item;
             }
             if (ExternalEvidenceCache.Count > ExternalEvidenceCacheLimit)
@@ -846,11 +862,9 @@ internal static partial class AIrhythmDataState
                     ExternalEvidenceCache.Remove(key);
             }
         }
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        // 外部情報 — Reuse lookup results that were already obtained through the Host-managed/manual refresh path.
-        // This adds no network traffic; it only turns transient provider evidence into long-lived learner input.
+        // 外部情報 — This is product learning, not Developer Diagnostics. Preserve it in both build modes.
+        // Only verified work/alias evidence is admitted by the persistence boundary.
         PersistNormalizationLearnerExternalStructuralEvidence(materialized);
-#endif
     }
 
     private static void PruneExternalEvidenceState(DateTimeOffset now)

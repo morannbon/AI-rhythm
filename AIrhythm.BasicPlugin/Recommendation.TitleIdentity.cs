@@ -353,7 +353,7 @@ internal static partial class AIrhythmRecommendationEngine
     private static readonly string[] BroadcastContainerSuffixes =
     {
         "アワー", "劇場", "ロードショー", "プレミアム", "シネマ", "アニメイズム",
-        "ドラマ", "映画", "シアター", "セレクション", "コレクション", "特集", "映画祭", "ショーケース", "サスペンス"
+        "ドラマ", "映画", "シアター", "セレクション", "コレクション", "特集", "映画祭", "ショーケース", "サスペンス", "名作選"
     };
 
     // 作品識別 — Status-only EPG entries are not identifiable works. No per-programme exceptions: only
@@ -676,6 +676,21 @@ internal static partial class AIrhythmRecommendationEngine
     private static readonly Regex TournamentWorkMarker = new(@"(?:選手権|トーナメント|クラシック|グランプリ|オープン|カップ|大会|杯|ツアー)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex TournamentBroadcastPartSuffix = new(@"^(?<work>.+?)\s+(?<part>(?:Part|パート)\s*[0-9０-９]{1,2}(?:\s*[+＋/&＆／〜～~-]\s*(?:(?:Part|パート)\s*)?[0-9０-９]{1,2})?)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex TournamentBroadcastDaySuffix = new(@"^(?<work>.+?)\s+(?<day>第\s*[0-9０-９]{1,2}\s*日(?:目)?|[0-9０-９]{1,2}\s*日目|初日|最終日)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // 作品識別 — A numbered broadcast segment is meaningful only after an explicit tournament day.
+    // An isolated (1) is still ambiguous and must retain the existing same-service evidence policy.
+    private static readonly Regex TournamentDayAndNumberedSegment = new(
+        @"^(?<work>.+?)\s+(?<day>第\s*[0-9]{1,2}\s*日(?:目)?|[0-9]{1,2}\s*日目|初日|最終日)\s*(?<part>\([0-9]{1,2}\)|(?<=\s)[0-9]{1,2})$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // The edition is metadata independent of tournament Work. A year is kept in the
+    // final canonical identity so different annual competitions never share a Work.
+    private static readonly Regex TournamentEditionPrefix = new(
+        @"^(?<edition>第\s*[0-9]{1,3}\s*回(?:記念)?)\s+(?<work>.+)$", RegexOptions.Compiled);
+    private static readonly Regex TournamentYearPrefix = new(
+        @"^(?<year>(?:19|20)[0-9]{2})\s+(?<work>.+)$", RegexOptions.Compiled);
+    private static readonly Regex TournamentYearSuffix = new(
+        @"^(?<work>.+?[^0-9])\s*(?<year>(?:19|20)[0-9]{2})$", RegexOptions.Compiled);
+    private static readonly Regex TournamentExplicitYear = new(
+        @"(?:^|/)(?<year>(?:19|20)[0-9]{2})(?:$|/)", RegexOptions.Compiled);
     // Bracketed EPG schedule variants are ordinary day metadata, including a broadcaster's
     // replacement-square marker. Require a complete bracket pair and a true tournament Work.
     private static readonly Regex TournamentBracketedDaySuffix = new(@"^(?<work>.+?)\s*[<＜]\s*(?<day>第\s*[0-9０-９]{1,2}\s*日(?:目)?|[0-9０-９]{1,2}\s*日目|初日|最終日)\s*[□]?[>＞]$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -684,6 +699,33 @@ internal static partial class AIrhythmRecommendationEngine
         => title.Count(char.IsLetterOrDigit) >= 6
             && title.Any(char.IsLetter)
             && TournamentWorkMarker.IsMatch(title);
+
+    // 作品識別 — Only the common tournament parser may interpret day, session, annual
+    // edition and calendar year. The caller passes airing time because a broadcaster
+    // can omit the year from the title while another describes the same event as 2026.
+    // Source titles and stored recording facts are never rewritten.
+    private static bool TryCanonicalTournamentWork(
+        string? title, DateTimeOffset? airing, out string workKey, out string displayTitle)
+    {
+        workKey = string.Empty;
+        displayTitle = string.Empty;
+        if (string.IsNullOrWhiteSpace(title) || !TournamentWorkMarker.IsMatch(title))
+            return false;
+        var parts = ParseCanonicalTitleParts(title);
+        if (!HasTournamentWorkBoundary(parts.Work)
+            || (!HasParsedTournamentBroadcastSchedule(parts) && parts.SeasonOrEdition.Length == 0))
+            return false;
+
+        var explicitYear = TournamentExplicitYear.Match(parts.SeasonOrEdition);
+        var year = explicitYear.Success
+            ? int.Parse(explicitYear.Groups["year"].Value, CultureInfo.InvariantCulture)
+            : airing?.Year ?? 0;
+        if (year is < 1900 or > 2099)
+            return false;
+        workKey = year.ToString(CultureInfo.InvariantCulture) + CompactIdentity(parts.Work);
+        displayTitle = parts.Work + " " + year.ToString(CultureInfo.InvariantCulture);
+        return true;
+    }
 
     // 作品識別 — The canonical parser is the only authority for recognized tournament schedule attributes.
     // It is safe to keep the parsed Work against a legacy alias or learner promotion that still embeds its day.
@@ -708,16 +750,18 @@ internal static partial class AIrhythmRecommendationEngine
             && source.AsSpan().TrimStart().StartsWith("<".AsSpan(), StringComparison.Ordinal))
             return true;
         if (parts.Subtitle.Length == 0) return false;
-        var normalized = NormalizeCanonicalWhitespace(StripNonIdentityBroadcastAnnotations(
-            source.Normalize(NormalizationForm.FormKC)));
-        if (TrySplitProgrammeEpisodeBrackets(normalized, out var bracketedWork, out _)
+        var normalized = NormalizeCanonicalWhitespace(source.Normalize(NormalizationForm.FormKC));
+        var withoutBroadcastTags = StripNonIdentityBroadcastAnnotations(normalized);
+        if (TrySplitProgrammeEpisodeBrackets(withoutBroadcastTags, out var bracketedWork, out _)
             && string.Equals(CompactIdentity(bracketedWork), CompactIdentity(parts.Work), StringComparison.OrdinalIgnoreCase))
             return true;
+        // Do not erase a mid-title broadcast tag before the shared boundary parser
+        // has decided whether it separates a descriptive headline from a Work.
         if (TrySplitAiredTitleAndDetail(normalized, out var airedTitle, out _)
             && string.Equals(CompactIdentity(ParseCanonicalTitleParts(airedTitle).Work),
                 CompactIdentity(parts.Work), StringComparison.OrdinalIgnoreCase))
             return true;
-        return TrySplitPunctuatedProgrammeTopic(normalized, out var punctuatedWork, out _)
+        return TrySplitPunctuatedProgrammeTopic(withoutBroadcastTags, out var punctuatedWork, out _)
             && string.Equals(CompactIdentity(punctuatedWork), CompactIdentity(parts.Work), StringComparison.OrdinalIgnoreCase);
     }
 
@@ -767,7 +811,12 @@ internal static partial class AIrhythmRecommendationEngine
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static bool MayHaveAiredSupplementaryDetail(string value)
-        => value.AsSpan().IndexOfAny('▼', '★', '☆') >= 0
+        // A known delimiter is not required: an independently quoted Work may
+        // have a broadcaster-specific symbol which the structural role parser
+        // can classify without a literal separator allowlist.
+        => value.IndexOfAny(['「', '『']) >= 0
+            || value.IndexOf('[') >= 0
+            || value.IndexOfAny(['▼', '▽', '★', '☆']) >= 0
             || value.IndexOf('◆') >= 0
             || value.Contains("ノーカット", StringComparison.Ordinal)
             || value.Contains("字幕版", StringComparison.Ordinal)
@@ -783,6 +832,215 @@ internal static partial class AIrhythmRecommendationEngine
             || (value.IndexOfAny(['×', '＆', '&']) >= 0
                 && value.IndexOfAny(['!', '！', '。']) >= 0
                 && value.IndexOf(' ') >= 0);
+
+    // 作品識別 — Resolve a quoted programme's leading broadcast role before assessing
+    // the right-hand text. The role of a prefix is structural: a slot + programme form,
+    // a bare programme form, or a complete slot. Unknown prefixes remain ambiguous.
+    // This is shared by the title parser and the evidence-backed description learner.
+    private static bool TryResolveQuotedBroadcastPrefix(
+        string prefix, out string container, out string contentType)
+    {
+        container = string.Empty;
+        contentType = string.Empty;
+        if (prefix.Length >= 4 && prefix[0] == '【' && prefix[^1] == '】'
+            && prefix.AsSpan(1, prefix.Length - 2).IndexOfAny('【', '】') < 0)
+        {
+            container = prefix[1..^1].Trim();
+            return true;
+        }
+
+        if (IsBroadcastProgrammeForm(prefix))
+        {
+            contentType = prefix;
+            return true;
+        }
+
+        // Work titles may themselves contain a middle dot. Only a confirmed
+        // broadcast-slot label *and* a complete form label establish this split.
+        var boundary = prefix.LastIndexOf('・');
+        if (boundary >= 2 && boundary < prefix.Length - 1)
+        {
+            var possibleContainer = prefix[..boundary].Trim();
+            var possibleForm = prefix[(boundary + 1)..].Trim();
+            if (LooksLikeBroadcastContainerLabel(possibleContainer) && IsBroadcastProgrammeForm(possibleForm))
+            {
+                container = possibleContainer;
+                contentType = possibleForm;
+                return true;
+            }
+        }
+
+        if (!LooksLikeBroadcastContainerLabel(prefix))
+            return false;
+        container = prefix;
+        return true;
+    }
+
+    private static bool IsBroadcastProgrammeForm(string value)
+        => value is "映画" or "ドラマ" or "アニメ" or "ドキュメンタリー";
+
+    // Source-aware inline broadcast metadata can delimit an editorial headline.
+    // A flag alone is not a Work boundary: require a preceding standalone title,
+    // a long multi-clause editorial tail and no numeric episode/edition marker. These
+    // are broadcast structure constraints, not a programme-title allowlist.
+    private static readonly Regex InlineBroadcastFlag = new(
+        @"\[[^\]\r\n]{1,12}\]", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // One necessary mark set for inline editorial descriptions. A status tag at
+    // the end of a title is not an invitation to allocate and parse its empty tail.
+    private static readonly char[] InlineEditorialSentenceMarks =
+        ['＆', '&', '×', '!', '！', '。', '?', '？', '▽', '▼', '★', '☆'];
+
+    private static bool TrySplitInlineBroadcastDescription(
+        string source, out string airedTitle, out string description)
+    {
+        airedTitle = string.Empty;
+        description = string.Empty;
+        if (source.IndexOf('[') < 3 || source.IndexOfAny(InlineEditorialSentenceMarks) < 0)
+            return false;
+        for (var match = InlineBroadcastFlag.Match(source); match.Success; match = match.NextMatch())
+        {
+            // Keep the original role policy. Check necessary tail length and
+            // punctuation before creating strings or running annotation regexes.
+            var remaining = source.AsSpan(match.Index + match.Length).Trim();
+            if (match.Index < 3 || remaining.Length < 16
+                || remaining.IndexOfAny(InlineEditorialSentenceMarks) < 0)
+                continue;
+            // Only an independently recognized broadcast annotation may act as a separator.
+            if (!string.IsNullOrWhiteSpace(StripNonIdentityBroadcastAnnotations(match.Value)))
+                continue;
+            var tail = StripNonIdentityBroadcastAnnotations(remaining.ToString()).Trim();
+            if (tail.Length < 16 || !ContainsIndependentSentenceShape(tail)
+                || tail.IndexOfAny(InlineEditorialSentenceMarks) < 0
+                || tail.IndexOfAny(['「', '」', '『', '』']) >= 0
+                || Regex.IsMatch(tail, @"^(?:第\s*[0-9]+\s*(?:話|回|期|部)|(?:episode|ep\.?|season|series)\s*[0-9]+)",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                continue;
+            var head = source[..match.Index].Trim();
+            if (head.Count(char.IsLetterOrDigit) < 3)
+                continue;
+            airedTitle = head;
+            description = tail;
+            return true;
+        }
+        return false;
+    }
+
+    // An explicit credit label and its value immediately after a closed quoted
+    // Work are an editorial role, even if the broadcaster omits a sentence mark.
+    private static readonly Regex QuotedEditorialCredit = new(
+        @"^(?:出演|主演|監督|原作)\s*[:：]\s*[\p{L}\p{N}]{2,}",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // A lightweight, corpus-trained role evidence model. Only independently
+    // shaped broadcast titles contribute: repeated broadcasts of the same Work
+    // are never multiple votes. This model does not compare programme titles or
+    // promotional phrases against a dictionary. It learns whether descriptive
+    // sentence-shaped tails occur independently across other quoted Works.
+    internal sealed record QuotedDescriptionRoleEvidence(
+        int IndependentDescriptionWorks, int IndependentContinuationWorks)
+    {
+        // A missing sentence terminator is ambiguous in isolation. Only broad
+        // cross-work corpus support may extend a high-certainty syntax decision.
+        internal bool SupportsUnpunctuatedDescription
+            => IndependentDescriptionWorks >= 12
+               && IndependentDescriptionWorks >= (IndependentContinuationWorks + 1) * 4;
+    }
+
+    private static QuotedDescriptionRoleEvidence LearnQuotedDescriptionRoles(IEnumerable<string> titles)
+    {
+        var descriptive = new HashSet<string>(StringComparer.Ordinal);
+        var continuation = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in titles.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal))
+        {
+            if (raw.IndexOfAny(['「', '『']) < 0)
+                continue;
+            var text = NormalizeCanonicalWhitespace(
+                StripNonIdentityBroadcastAnnotations(raw.Normalize(NormalizationForm.FormKC)));
+            if (!TryGetQuotedDescriptionShape(text, out _, out var detail, out var work, out var explicitCredit))
+                continue;
+            var key = CompactIdentity(work);
+            if (key.Length == 0)
+                continue;
+            if (explicitCredit || IsStandaloneDescriptionSentence(detail))
+                descriptive.Add(key);
+            else if (!ContainsIndependentSentenceShape(detail))
+                continuation.Add(key);
+        }
+        // A Work in both populations is contested. The ledger stores both roles
+        // and excludes a conflicting family instead of silently treating it as
+        // negative evidence.
+        var evidence = AIrhythmDataState.ObserveQuotedDescriptionRoleFamilies(descriptive, continuation);
+        return new QuotedDescriptionRoleEvidence(evidence.Descriptive, evidence.Continuation);
+    }
+
+    private static bool ContainsIndependentSentenceShape(string detail)
+    {
+        var letters = detail.Count(char.IsLetterOrDigit);
+        return letters >= 12
+            && detail.Any(ch => ch >= 'ぁ' && ch <= 'ゖ')
+            && !detail.Any(char.IsDigit);
+    }
+
+    private static bool IsStandaloneDescriptionSentence(string detail)
+        => ContainsIndependentSentenceShape(detail)
+           && detail.Length > 0
+           && detail[^1] is '!' or '！' or '?' or '？' or '。';
+
+    // A quotation alone does not prove that the suffix is advertising.
+    // Require a settled broadcast slot/form plus either an outside-quote
+    // editorial marker or an explicit role-qualified credit. Distinct official
+    // editions and ambiguous subtitles are retained.
+    private static bool TryGetQuotedDescriptionShape(
+        string normalized, out string airedHead, out string detail, out string work,
+        out bool explicitCredit)
+    {
+        airedHead = string.Empty;
+        detail = string.Empty;
+        work = string.Empty;
+        explicitCredit = false;
+        var quoted = CanonicalTitleRegex01.Match(normalized);
+        if (!quoted.Success)
+            return false;
+        var prefix = quoted.Groups["container"].Value.Trim(' ', '・', '-', '－', ':', '：');
+        if (!TryResolveQuotedBroadcastPrefix(prefix, out _, out _))
+            return false;
+        work = quoted.Groups["work"].Value.Trim();
+        var rawTail = quoted.Groups["tail"].Value.Trim();
+        if (work.Count(char.IsLetterOrDigit) < 2 || rawTail.Length < 3)
+            return false;
+
+        // Check the character category for explicit punctuation and the already
+        // established generic credit-role grammar for an unpunctuated credit.
+        // Both occur strictly outside the closing Work quotation.
+        var separatorCategory = CharUnicodeInfo.GetUnicodeCategory(rawTail[0]);
+        var marked = separatorCategory is UnicodeCategory.OtherSymbol or UnicodeCategory.DashPunctuation;
+        explicitCredit = !marked && QuotedEditorialCredit.IsMatch(rawTail);
+        if (!marked && !explicitCredit)
+            return false;
+        detail = (marked ? rawTail[1..] : rawTail).Trim();
+        if (detail.Length < 8 || detail.IndexOfAny(['「', '」', '『', '』']) >= 0)
+            return false;
+        airedHead = normalized[..quoted.Groups["tail"].Index].Trim();
+        return true;
+    }
+
+    private static bool TrySplitQuotedBroadcastDescription(
+        string normalized, QuotedDescriptionRoleEvidence? learned,
+        out string airedHead, out string description)
+    {
+        if (!TryGetQuotedDescriptionShape(normalized, out airedHead, out description, out _,
+                out var explicitCredit))
+            return false;
+        if (explicitCredit || IsStandaloneDescriptionSentence(description))
+            return true;
+        if (ContainsIndependentSentenceShape(description)
+            && learned is { SupportsUnpunctuatedDescription: true })
+            return true;
+        airedHead = string.Empty;
+        description = string.Empty;
+        return false;
+    }
 
     // A suffix delimiter within the original quoted Work is not a broadcast
     // boundary. This common guard applies to every kind of supplementary suffix.
@@ -800,30 +1058,52 @@ internal static partial class AIrhythmRecommendationEngine
     }
 
     private static string AiredTitleEvidenceText(string? title)
+        => AiredTitleEvidenceTextCore(title, null);
+
+    private static string AiredTitleEvidenceTextCore(
+        string? title, QuotedDescriptionRoleEvidence? learned)
     {
         var raw = title ?? string.Empty;
         if (!MayHaveAiredSupplementaryDetail(raw))
             return raw;
-        var normalized = StripNonIdentityBroadcastAnnotations(raw.Normalize(NormalizationForm.FormKC));
-        return TrySplitAiredTitleAndDetail(normalized, out var airedTitle, out _)
+        var normalized = raw.Normalize(NormalizationForm.FormKC);
+        return TrySplitAiredTitleAndDetailCore(normalized, learned, out var airedTitle, out _)
             ? airedTitle : raw;
     }
 
     private static bool TrySplitAiredTitleAndDetail(
         string normalized, out string airedTitle, out string detail)
+        => TrySplitAiredTitleAndDetailCore(normalized, null, out airedTitle, out detail);
+
+    private static bool TrySplitAiredTitleAndDetailCore(
+        string normalized, QuotedDescriptionRoleEvidence? learned,
+        out string airedTitle, out string detail)
     {
         airedTitle = normalized;
         detail = string.Empty;
         if (!MayHaveAiredSupplementaryDetail(normalized))
             return false;
 
+        // Inline flags are only a boundary when the following text independently
+        // has the shape of an editorial description. The original source must be
+        // checked before the broadcast tags are removed.
+        if (TrySplitInlineBroadcastDescription(normalized, out airedTitle, out detail))
+            return true;
+        normalized = StripNonIdentityBroadcastAnnotations(normalized);
+        airedTitle = normalized;
+
+        // Quoted Works, explicit credit roles and corpus-supported descriptions
+        // use the same parser for local keys, learner evidence and all consumers.
+        if (TrySplitQuotedBroadcastDescription(normalized, learned, out airedTitle, out detail))
+            return true;
+
         // Earliest *proved* outside-quote boundary wins; no per-title fallback or
         // later display overwrite. The same original Work is used by every consumer.
         var divider = -1;
         var dividerWidth = 0;
-        for (var i = normalized.IndexOf('▼'); i >= 0; i = normalized.IndexOf('▼', i + 1))
+        for (var i = 0; i < normalized.Length; i++)
         {
-            if (!IsOutsideQuotedWork(normalized, i))
+            if (normalized[i] is not ('▼' or '▽') || !IsOutsideQuotedWork(normalized, i))
                 continue;
             divider = i;
             dividerWidth = 1;
@@ -939,6 +1219,12 @@ internal static partial class AIrhythmRecommendationEngine
 
         // 作品識別 — Structural probes provide normalized text; other callers normalize here.
         var normalized = alreadyNormalized ? value : value.Normalize(NormalizationForm.FormKC);
+        // Preserve the original location of an inline broadcast flag before
+        // stripping it. The split itself is the shared title-only role policy.
+        var hasInlineDescription = TrySplitInlineBroadcastDescription(
+            normalized, out var inlineAiredTitle, out var inlineDescription);
+        if (hasInlineDescription)
+            normalized = inlineAiredTitle;
         normalized = StripNonIdentityBroadcastAnnotations(normalized);
         if (!alreadyNormalized || !ReferenceEquals(normalized, value))
             normalized = NormalizeCanonicalWhitespace(normalized);
@@ -972,7 +1258,7 @@ internal static partial class AIrhythmRecommendationEngine
         var seasonOrEdition = string.Empty;
         var episode = string.Empty;
         var part = string.Empty;
-        var subtitle = string.Empty;
+        var subtitle = hasInlineDescription ? inlineDescription : string.Empty;
         var eventName = string.Empty;
         var stage = string.Empty;
         var location = string.Empty;
@@ -1035,12 +1321,6 @@ internal static partial class AIrhythmRecommendationEngine
             var quotedPrefix = quotedWork.Groups["container"].Value.Trim(' ', '・', '-', '－', ':', '：');
             var quotedBody = quotedWork.Groups["work"].Value.Trim();
             var tail = quotedWork.Groups["tail"].Value.Trim();
-            // 作品識別 — A fully bracketed lead-in is explicit broadcast-container syntax, even when the label has no
-            // conventional container suffix (e.g. a time slot). Only accept a complete bracket pair and a nonempty
-            // quoted Work.  Never infer a container from an unbracketed marketing or sponsor prefix.
-            var explicitBracketContainer = quotedPrefix.Length >= 4
-                && quotedPrefix[0] == '【' && quotedPrefix[^1] == '】'
-                && quotedPrefix.AsSpan(1, quotedPrefix.Length - 2).IndexOfAny('【', '】') < 0;
             var attributedDrama = quotedPrefix.IndexOf(' ') >= 0
                 ? CanonicalAttributedDramaPrefixRegex.Match(quotedPrefix)
                 : Match.Empty;
@@ -1053,55 +1333,13 @@ internal static partial class AIrhythmRecommendationEngine
                 if (tail.Length > 0)
                     workRoot = $"{workRoot} {tail}";
             }
-            else if (explicitBracketContainer || LooksLikeBroadcastContainerLabel(quotedPrefix))
+            else if (TryResolveQuotedBroadcastPrefix(quotedPrefix, out var parsedContainer, out var parsedForm))
             {
-                if (explicitBracketContainer)
-                {
-                    container = quotedPrefix[1..^1].Trim();
-                    workRoot = quotedBody;
-                    if (tail.Length > 0)
-                        workRoot = $"{workRoot} {tail}";
-                }
-                else
-                {
-                    // 作品識別 — 「映画『作品』」のように型ラベルだけが前置きされる場合は Container ではなく ContentType。
-                if (string.Equals(quotedPrefix, "映画", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(quotedPrefix, "ドラマ", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(quotedPrefix, "アニメ", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(quotedPrefix, "ドキュメンタリー", StringComparison.OrdinalIgnoreCase))
-                {
-                    contentType = quotedPrefix;
-                }
-                else
-                {
-                    // 作品識別 — 「土曜プレミアム・映画『作品』」のように、枠名の後ろへ型ラベルが 連結される場合は Container と ContentType を分ける。
-                    var separator = quotedPrefix.LastIndexOf('・');
-                if (separator >= 2 && separator < quotedPrefix.Length - 1)
-                {
-                    var possibleContainer = quotedPrefix[..separator].Trim();
-                    var possibleType = quotedPrefix[(separator + 1)..].Trim();
-                    if (LooksLikeBroadcastContainerLabel(possibleContainer)
-                        && (string.Equals(possibleType, "映画", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(possibleType, "ドラマ", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(possibleType, "アニメ", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        container = possibleContainer;
-                        contentType = possibleType;
-                    }
-                    else
-                    {
-                        container = quotedPrefix;
-                    }
-                }
-                    else
-                    {
-                        container = quotedPrefix;
-                    }
-                }
+                container = parsedContainer;
+                contentType = parsedForm;
                 workRoot = quotedBody;
                 if (tail.Length > 0)
                     workRoot = $"{workRoot} {tail}";
-                }
             }
             else
             {
@@ -1396,26 +1634,57 @@ internal static partial class AIrhythmRecommendationEngine
             }
         }
 
-        // 作品識別 — Competition programme schedules are separate from Work identity. Remove a terminal
-        // broadcast part first, then its tournament day, so "第2日 Part1+2" and "最終日 Part2" resolve to
-        // the same tournament Work while retaining both details on their own canonical axes. A non-tournament
-        // series with "Part2" retains that text as part of Work. Different events and years remain distinct.
+        // 作品識別 — Determine the broadcast schedule before interpreting any generic episode number.
+        // A day followed by (1) or a separate numeric segment is a tournament broadcast part,
+        // never a separate work or an unverified same-service episode. Preserve day and part axes.
         if (MayContainTournamentScheduleSuffix(workRoot))
         {
-            var broadcastPart = TournamentBroadcastPartSuffix.Match(workRoot);
-            if (broadcastPart.Success && HasTournamentWorkBoundary(broadcastPart.Groups["work"].Value))
+            var dayAndSegment = TournamentDayAndNumberedSegment.Match(workRoot);
+            if (dayAndSegment.Success && HasTournamentWorkBoundary(dayAndSegment.Groups["work"].Value))
             {
-                part = broadcastPart.Groups["part"].Value.Trim();
-                workRoot = broadcastPart.Groups["work"].Value.TrimEnd();
+                eventName = dayAndSegment.Groups["day"].Value.Trim();
+                part = dayAndSegment.Groups["part"].Value.Trim();
+                workRoot = dayAndSegment.Groups["work"].Value.TrimEnd();
             }
-
-            var tournamentDay = TournamentBroadcastDaySuffix.Match(workRoot);
-            if (!tournamentDay.Success)
-                tournamentDay = TournamentBracketedDaySuffix.Match(workRoot);
-            if (tournamentDay.Success && HasTournamentWorkBoundary(tournamentDay.Groups["work"].Value))
+            else
             {
-                eventName = tournamentDay.Groups["day"].Value.Trim();
-                workRoot = tournamentDay.Groups["work"].Value.TrimEnd();
+                var broadcastPart = TournamentBroadcastPartSuffix.Match(workRoot);
+                if (broadcastPart.Success && HasTournamentWorkBoundary(broadcastPart.Groups["work"].Value))
+                {
+                    part = broadcastPart.Groups["part"].Value.Trim();
+                    workRoot = broadcastPart.Groups["work"].Value.TrimEnd();
+                }
+
+                var tournamentDay = TournamentBroadcastDaySuffix.Match(workRoot);
+                if (!tournamentDay.Success)
+                    tournamentDay = TournamentBracketedDaySuffix.Match(workRoot);
+                if (tournamentDay.Success && HasTournamentWorkBoundary(tournamentDay.Groups["work"].Value))
+                {
+                    eventName = tournamentDay.Groups["day"].Value.Trim();
+                    workRoot = tournamentDay.Groups["work"].Value.TrimEnd();
+                }
+            }
+        }
+
+        // 作品識別 — The named competition is Work. Calendar year and commemorative edition
+        // are independent evidence axes. Apply only when the remainder is a genuine tournament;
+        // do not strip a bare year or 第N回 from ordinary programmes.
+        if (TournamentWorkMarker.IsMatch(workRoot))
+        {
+            var ordinal = TournamentEditionPrefix.Match(workRoot);
+            if (ordinal.Success && HasTournamentWorkBoundary(ordinal.Groups["work"].Value))
+            {
+                seasonOrEdition = ordinal.Groups["edition"].Value.Trim();
+                workRoot = ordinal.Groups["work"].Value.Trim();
+            }
+            var yearPrefix = TournamentYearPrefix.Match(workRoot);
+            var yearSuffix = TournamentYearSuffix.Match(workRoot);
+            var yearMatch = yearPrefix.Success ? yearPrefix : yearSuffix;
+            if (yearMatch.Success && HasTournamentWorkBoundary(yearMatch.Groups["work"].Value))
+            {
+                var year = yearMatch.Groups["year"].Value;
+                seasonOrEdition = seasonOrEdition.Length == 0 ? year : seasonOrEdition + "/" + year;
+                workRoot = yearMatch.Groups["work"].Value.Trim();
             }
         }
 
@@ -1988,6 +2257,12 @@ internal static partial class AIrhythmRecommendationEngine
             return false;
 
         var normalized = StripNonIdentityBroadcastAnnotations(title.Normalize(NormalizationForm.FormKC)).Trim();
+        // 作品識別 — The same parser already classified an explicitly numbered tournament
+        // broadcast segment as Part. Do not reclassify it as an episode or seed a numeric
+        // series alias from it in any downstream consumer.
+        if (MayContainTournamentScheduleSuffix(normalized) && HasTournamentWorkBoundary(normalized)
+            && HasParsedTournamentBroadcastSchedule(ParseCanonicalTitleParts(normalized, alreadyNormalized: true)))
+            return false;
         var match = Regex.Match(normalized, @"^(.*?)[（(]\s*([0-9]+)\s*[）)]\s*$");
         if (!match.Success
             || !int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out value))

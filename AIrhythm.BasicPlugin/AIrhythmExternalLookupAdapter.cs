@@ -332,7 +332,8 @@ internal static class AIrhythmExternalLookupAdapter
 
     public static IReadOnlyList<AIrhythmExternalEvidence> Normalize(
         AIrhythmExternalEvidenceResult result,
-        string queryTitle)
+        string queryTitle,
+        string parentShowId = "")
     {
         if (!result.Success || string.IsNullOrWhiteSpace(result.Body))
             return Array.Empty<AIrhythmExternalEvidence>();
@@ -341,7 +342,7 @@ internal static class AIrhythmExternalLookupAdapter
         {
             return result.ProviderId.ToLowerInvariant() switch
             {
-                TvMazeProviderId => NormalizeTvMaze(result, queryTitle),
+                TvMazeProviderId => NormalizeTvMaze(result, queryTitle, parentShowId),
                 _ => Array.Empty<AIrhythmExternalEvidence>()
             };
         }
@@ -406,7 +407,7 @@ internal static class AIrhythmExternalLookupAdapter
         }
     }
 
-    private static IReadOnlyList<AIrhythmExternalEvidence> NormalizeTvMaze(AIrhythmExternalEvidenceResult result, string queryTitle)
+    private static IReadOnlyList<AIrhythmExternalEvidence> NormalizeTvMaze(AIrhythmExternalEvidenceResult result, string queryTitle, string parentShowId)
     {
         using var document = JsonDocument.Parse(result.Body);
         if (string.Equals(result.Operation, "SearchShow", StringComparison.OrdinalIgnoreCase))
@@ -456,7 +457,8 @@ internal static class AIrhythmExternalLookupAdapter
                 ParseDate(ReadString(item, "airdate")),
                 "episode",
                 1d,
-                DateTimeOffset.Now)).Where(item => item.EntityId.Length > 0).ToArray();
+                DateTimeOffset.Now,
+                ParentShowId: parentShowId)).Where(item => item.EntityId.Length > 0 && parentShowId.Length > 0).ToArray();
         }
 
         if (string.Equals(result.Operation, "GetAliases", StringComparison.OrdinalIgnoreCase))
@@ -465,7 +467,7 @@ internal static class AIrhythmExternalLookupAdapter
                 return Array.Empty<AIrhythmExternalEvidence>();
             return document.RootElement.EnumerateArray().Take(100).Select(item => new AIrhythmExternalEvidence(
                 TvMazeProviderId,
-                string.Empty,
+                parentShowId,
                 string.Empty,
                 string.IsNullOrWhiteSpace(ReadString(item, "name")) ? Array.Empty<string>() : new[] { ReadString(item, "name") },
                 "alias",
@@ -474,7 +476,8 @@ internal static class AIrhythmExternalLookupAdapter
                 null,
                 "alias",
                 1d,
-                DateTimeOffset.Now)).Where(item => item.Aliases.Count > 0).ToArray();
+                DateTimeOffset.Now,
+                ParentShowId: parentShowId)).Where(item => item.Aliases.Count > 0 && parentShowId.Length > 0).ToArray();
         }
 
         return Array.Empty<AIrhythmExternalEvidence>();
@@ -534,8 +537,7 @@ internal static class AIrhythmExternalLookupAdapter
         var b = Compact(right ?? string.Empty);
         if (a.Length == 0 || b.Length == 0) return 0d;
         if (string.Equals(a, b, StringComparison.Ordinal)) return 1d;
-        if (a.Contains(b, StringComparison.Ordinal) || b.Contains(a, StringComparison.Ordinal))
-            return (double)Math.Min(a.Length, b.Length) / Math.Max(a.Length, b.Length);
+        // 外部情報 — A shared substring is not proof of one work. Require the entire normalized name.
         return 0d;
     }
 

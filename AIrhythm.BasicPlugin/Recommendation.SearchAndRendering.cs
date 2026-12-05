@@ -493,12 +493,12 @@ internal static partial class AIrhythmRecommendationEngine
             var local = LocalWorkKeyCached(evaluation, service, identityContext);
             var alias = CanonicalizeLocalWorkKey(local, service, identityContext.WorkAliases);
             var promotionLookup = CompactIdentity(NormalizationLearnerComparableTitle(evaluation));
-            string? candidate = null;
+            AIrhythmNormalizationPromotionEntry? candidate = null;
             var hasPromotion = promotionLookup.Length > 0
                 && identityContext.NormalizationPromotions.TryGetValue(promotionLookup, out candidate)
-                && !string.IsNullOrWhiteSpace(candidate);
+                && !string.IsNullOrWhiteSpace(candidate?.LearnedWork);
             var final = CanonicalWorkKey(item, identityContext);
-            var chosen = hasPromotion && string.Equals(final, candidate, StringComparison.OrdinalIgnoreCase)
+            var chosen = hasPromotion && string.Equals(final, candidate?.LearnedWork, StringComparison.OrdinalIgnoreCase)
                 ? "promotion" : string.Equals(final, alias, StringComparison.OrdinalIgnoreCase)
                     ? "local_or_alias" : "other";
             return new
@@ -512,7 +512,8 @@ internal static partial class AIrhythmRecommendationEngine
                 local,
                 alias,
                 promotionLookup,
-                promotion = hasPromotion ? candidate : string.Empty,
+                promotion = hasPromotion ? candidate!.LearnedWork : string.Empty,
+                familyEvidence = hasPromotion && candidate!.IndependentFamilyEvidence,
                 selected = chosen,
                 final,
                 display = CanonicalWorkDisplayTitle(item, identityContext)
