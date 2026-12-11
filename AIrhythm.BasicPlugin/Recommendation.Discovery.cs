@@ -7,7 +7,8 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmRuntimeSnapshot snapshot,
         IReadOnlyList<AIrhythmRecommendation> allRecommendations,
         IReadOnlyList<AIrhythmRecommendation> recommendations,
-        AIrhythmEvidenceIdentityContext identityContext)
+        AIrhythmEvidenceIdentityContext identityContext,
+        IReadOnlyList<AIrhythmInterestSignal> interestSignals)
     {
         var now = DateTimeOffset.Now;
         var preferenceReservations = snapshot.Reservations
@@ -29,7 +30,7 @@ internal static partial class AIrhythmRecommendationEngine
             .Where(x => x.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        var interestWorks = AIrhythmDataState.GetInterestSignals()
+        var interestWorks = interestSignals
             .Select(x => x.SeriesKey)
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -515,14 +516,14 @@ internal static partial class AIrhythmRecommendationEngine
         foreach (var item in replayFinds.Take(6))
             AIrhythmDataState.WriteDeveloperLog($"AI_PAGE_SHELF_MODEL_SAMPLE shelf=replay work={item.SeriesKey} learnedFit={LearnedFit(item):0.000} shelfUtility={ReplayObjective(item):0.000} learnedAffinity={item.LearnedUserAffinity:0.000} modelAdjustment={item.LearnedUserModelAdjustment:0.000} maturity={item.LearnedUserModelMaturity:0.000}");
 #endif
-        string Shelf(string css, string icon, string title, string subtitle, IReadOnlyList<AIrhythmRecommendation> items, bool showScore = false)
+        string Shelf(string css, string icon, string title, string subtitle, IReadOnlyList<AIrhythmRecommendation> items, bool showScore = false, bool recovery = false)
         {
             if (items.Count == 0)
                 return $"<section class='discovery-shelf discovery-shelf-empty {css}'><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='shelf-empty'>現在候補はありません</div></section>";
             var cards = string.Join(string.Empty, items.Select((x, index) =>
             {
                 var scoreHtml = showScore ? $"<b>{x.Score}</b>" : string.Empty;
-                return $"<article class='spark-card'><div class='spark-rank'>{index + 1}</div><div class='spark-body'>{ProgramTitleElement("strong", x.Title)}<span>{AIrhythmHtml.Encode(x.ServiceName)}・{x.Start:MM/dd HH:mm}</span><p>{AIrhythmHtml.Encode(x.Reasons.Count > 0 ? string.Join("・", x.Reasons.Take(2)) : "あなたの傾向から発見")}</p>{ReserveButton(context, x, snapshot, true)}</div>{scoreHtml}</article>";
+                return $"<article class='spark-card'><div class='spark-rank'>{index + 1}</div><div class='spark-body'>{ProgramTitleElement("strong", x.Title)}<span>{AIrhythmHtml.Encode(x.ServiceName)}・{x.Start:MM/dd HH:mm}</span><p>{AIrhythmHtml.Encode(x.Reasons.Count > 0 ? string.Join("・", x.Reasons.Take(2)) : "あなたの傾向から発見")}</p>{ReserveButton(context, x, snapshot, true, recovery)}</div>{scoreHtml}</article>";
             }));
             return $"<section class='discovery-shelf {css}'><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='spark-grid'>{cards}</div></section>";
         }
@@ -532,14 +533,21 @@ internal static partial class AIrhythmRecommendationEngine
             .Take(6).ToArray();
 
         // 録画実績・復旧 — This shelf is a factual repair offer, not a preference score or a fuzzy Work search.
-        // Build one immutable occurrence index from admitted quality/failure facts and reuse the canonical
-        // single-episode identity and film-form contract for every past and future programme.
+        // Every route shares the same strict broadcast identity. An unnumbered work is service- and
+        // duration-bound; learning or a fuzzy title match never substitutes for recovery evidence.
+        static int RecordingDurationSeconds(TvAirRecordingHistoryDto row)
+        {
+            var start = row.ScheduledStartTime == default ? row.Start : row.ScheduledStartTime;
+            var duration = (row.End - start).TotalSeconds;
+            return duration > 0 && duration <= int.MaxValue ? (int)Math.Round(duration) : 0;
+        }
         var cleanReplacements = new Dictionary<AIrhythmRecoveryBroadcastIdentity, DateTimeOffset>();
         foreach (var cleanRecording in snapshot.RecoveryCleanHistory ?? Array.Empty<TvAirRecordingHistoryDto>())
         {
             if (!AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(cleanRecording)
                 || !TryCanonicalRecoveryBroadcastIdentity(cleanRecording.ProgramTitle, cleanRecording.Genre,
-                    ServiceIdentityOf(cleanRecording), identityContext, out var identity))
+                    ServiceIdentityOf(cleanRecording), identityContext, out var identity,
+                    RecordingDurationSeconds(cleanRecording)))
                 continue;
             var started = cleanRecording.ScheduledStartTime == default ? cleanRecording.Start : cleanRecording.ScheduledStartTime;
             if (!cleanReplacements.TryGetValue(identity, out var latest) || latest < started)
@@ -548,23 +556,32 @@ internal static partial class AIrhythmRecommendationEngine
 
         var unresolvedIssues = new Dictionary<AIrhythmRecoveryBroadcastIdentity,
             (TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart, bool Failure, long Severity)>();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var rejectedIdentity = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var alreadyReplaced = 0;
+#endif
         foreach (var source in snapshot.RecoveryHistory)
         {
             if (!AIrhythmRecoveryEvidencePolicy.IsDefective(source)) continue;
             var failed = AIrhythmRecoveryEvidencePolicy.IsFailure(source);
             if (!TryCanonicalRecoveryBroadcastIdentity(source.ProgramTitle, source.Genre,
-                    ServiceIdentityOf(source), identityContext, out var identity))
+                    ServiceIdentityOf(source), identityContext, out var identity,
+                    RecordingDurationSeconds(source)))
             {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 rejectedIdentity++;
+#endif
                 continue;
             }
             var started = source.ScheduledStartTime == default ? source.Start : source.ScheduledStartTime;
             if (cleanReplacements.TryGetValue(identity, out var latest)
                 && !AIrhythmRecoveryEvidencePolicy.StillUnresolved(started, latest))
             {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 alreadyReplaced++;
+#endif
                 continue;
             }
             var severity = failed ? long.MaxValue / 4 : AIrhythmRecoveryEvidencePolicy.QualitySeverity(source);
@@ -586,7 +603,9 @@ internal static partial class AIrhythmRecommendationEngine
         foreach (var eventRow in snapshot.Events)
         {
             if (!TryCanonicalRecoveryBroadcastIdentity(eventRow.Title, eventRow.Genre,
-                    ServiceIdentityOf(eventRow), identityContext, out var identity)
+                    ServiceIdentityOf(eventRow), identityContext, out var identity,
+                    eventRow.DurationSeconds > 0 ? eventRow.DurationSeconds :
+                        (int)(eventRow.End - eventRow.Start).TotalSeconds)
                 || !unresolvedIssues.TryGetValue(identity, out var issue)
                 || !AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart,
                     eventRow.Start, now))
@@ -613,20 +632,20 @@ internal static partial class AIrhythmRecommendationEngine
             .ToArray();
         var recovery = selectedRecovery
             .Select(x => x.Item with { Reasons = x.Failure
-                ? new[] { "録画できなかった番組", "同じ放送回を取り直せる候補" }
-                : new[] { "録画品質に問題があった番組", "同じ放送回を取り直せる候補" } })
+                ? new[] { "録画できなかった番組", "同じ内容を取り直せる候補" }
+                : new[] { "録画品質に問題があった番組", "同じ内容を取り直せる候補" } })
             .ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog(
             $"RECOVERY_SHELF_VERIFICATION history={snapshot.RecoveryHistory.Count} unresolved={unresolvedIssues.Count}"
             + $" identityDeferred={rejectedIdentity} cleanReplacement={alreadyReplaced} candidateMatches={candidateMatches.Count} selected={recovery.Length}"
-            + " policy=canonical_episode_or_exact_film later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
+            + " policy=canonical_episode_exact_film_or_service_duration_bound_standalone later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
         foreach (var row in selectedRecovery)
             AIrhythmDataState.WriteDeveloperLog(
                 $"RECOVERY_SHELF_MATCH sourceStation={row.Source.ServiceName} sourceProgramme={row.Source.ProgramTitle}"
                 + $" sourceStart={row.BroadcastStart:yyyy-MM-dd HH:mm} candidateStation={row.Item.ServiceName}"
                 + $" candidateProgramme={row.Item.Title} candidateStart={row.Item.Start:yyyy-MM-dd HH:mm}"
-                + $" cause={(row.Failure ? "failed" : "quality")} evidence=same_broadcast_content");
+                + $" cause={(row.Failure ? "failed" : "quality")} evidence=strict_recovery_broadcast_key");
 #endif
 
         return string.Concat(
@@ -634,7 +653,7 @@ internal static partial class AIrhythmRecommendationEngine
             Shelf("shelf-active", "REC", "いま録画中", "現在進行中の録画セッション", active),
             Shelf("shelf-tonight", "✦", "今夜のおすすめ", "夜6時から翌朝4時までの候補", tonight),
             "<div class='discovery-group-heading'><strong>もう一度</strong><span>再放送や、録画し直せる候補</span></div>",
-            Shelf("shelf-recovery", "FIX", "取り直し候補", "録画できなかった、または品質に問題があった放送回", recovery),
+            Shelf("shelf-recovery", "FIX", "取り直し候補", "録画できなかった、または品質に問題があった放送回", recovery, recovery: true),
             Shelf("shelf-replay", "↻", "再放送を見つける", "未予約・未録画の再放送候補", replayFinds),
             "<div class='discovery-group-heading'><strong>発見</strong><span>まだ録画していない作品や、いつもと少し違う候補</span></div>",
             Shelf("shelf-first-seen", "NEW", "はじめて見る作品", "未録画・未予約・自動追跡外から見つけた候補", firstSeen),

@@ -9,7 +9,8 @@ internal sealed record AIrhythmRecoveryAttempt(
     bool QualityDataAvailable, string QualitySource,
     bool? Succeeded = null, bool? ResultFinalized = null,
     string QualityCompleteness = "", string Genre = "",
-    string ReservationId = "", string RecordingId = "");
+    string ReservationId = "", string RecordingId = "",
+    long? TargetServiceScrambleCount = null);
 
 // 録画実績・復旧 — One factual admission policy for durable recording recovery evidence,
 // the snapshot and the discovery shelf. Cancellation is not a failed recording.
@@ -67,18 +68,24 @@ internal static class AIrhythmRecoveryEvidencePolicy
     // non-nullable Succeeded flag must not turn an absent value into a proven failure.
     // This same admission policy is used by both historical recording facts and recovery journal.
     internal static bool HasConcreteLegacyRecoveryEvidence(string? result, string? endReason,
-        bool? fileCreated, bool qualityDataAvailable, long? dropCount, long? errorCount, long? scrambleCount)
+        bool? fileCreated, bool qualityDataAvailable, long? dropCount, long? errorCount,
+        long? targetServiceScrambleCount)
     {
         return IsSuccessfulRecordingResult(result)
             || HasExplicitRecordingFailureEvidence(result, endReason, fileCreated)
             || (qualityDataAvailable
-                && ((dropCount ?? 0) > 0 || (errorCount ?? 0) > 0 || (scrambleCount ?? 0) > 0));
+                && ((dropCount ?? 0) > 0 || (errorCount ?? 0) > 0))
+            || (targetServiceScrambleCount ?? 0) > 0;
     }
 
+    // The TS-wide ScrambleCount includes unrelated services. Only the authoritative
+    // target-service ES count can prove a scramble defect. A null target counter is
+    // unknown, never a substitute zero or proof that TS-wide scrambling was relevant.
     internal static bool HasAbnormalQuality(TvAirRecordingHistoryDto item)
-        => !IsUserStopped(item) && item.QualityDataAvailable
-            && ((item.DropCount ?? 0) > 0 || (item.ErrorCount ?? 0) > 0
-                || (item.ScrambleCount ?? 0) > 0);
+        => !IsUserStopped(item)
+            && ((item.QualityDataAvailable
+                    && ((item.DropCount ?? 0) > 0 || (item.ErrorCount ?? 0) > 0))
+                || (item.TargetServiceScrambleCount ?? 0) > 0);
 
     // 録画実績・復旧 — Recording failure/quality must never depend on preference-learning admission.
     // Use this identical finalized-fact gate for the snapshot, journal and recovery display.
@@ -108,6 +115,7 @@ internal static class AIrhythmRecoveryEvidencePolicy
     internal static bool HasVerifiedCompleteQuality(TvAirRecordingHistoryDto item)
         => item.QualityDataAvailable
             && item.DropCount.HasValue && item.ErrorCount.HasValue && item.ScrambleCount.HasValue
+            && item.TargetServiceScrambleCount.HasValue
             && Regex.IsMatch(item.QualityCompleteness?.Trim() ?? string.Empty,
                 @"^(?:complete|completed|full|all|verified|完全|全項目)$", RegexOptions.IgnoreCase);
 
@@ -123,7 +131,7 @@ internal static class AIrhythmRecoveryEvidencePolicy
     internal static long QualitySeverity(TvAirRecordingHistoryDto item)
     {
         var errors = Math.Max(0L, item.ErrorCount ?? 0L);
-        var scrambled = Math.Max(0L, item.ScrambleCount ?? 0L);
+        var scrambled = Math.Max(0L, item.TargetServiceScrambleCount ?? 0L);
         var drops = Math.Max(0L, item.DropCount ?? 0L);
         var available = long.MaxValue - drops;
         if (errors > available / 1_000_000L) return long.MaxValue;
@@ -169,7 +177,9 @@ internal sealed record AIrhythmRecordingFact(
     bool ReservationOriginKnown = false,
     TvAirReservationIntent ReservationIntent = TvAirReservationIntent.Unspecified,
     string ReservationSource = "",
-    bool? Succeeded = null);
+    bool? Succeeded = null,
+    long? TargetServiceScrambleCount = null,
+    DateTimeOffset? ReservationCreatedAt = null);
 
 internal sealed record NormalizationLearnerLongTermSignal(
     string HypothesisKey,

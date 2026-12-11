@@ -320,9 +320,11 @@ internal static partial class AIrhythmRecommendationEngine
         // 保存・読込 — EvidenceSeriesKey is a pure title-only transform. Retain its result across render snapshots so
         // an external-evidence generation change does not discard bf252's Work Identity allocation savings.
         // Dynamic aliases/promotions are applied after this key.
-        if (SharedEvidenceSeriesKeys.TryGetValue(value, out var cached))
-            return cached;
+        return SharedEvidenceSeriesKeys.GetOrAdd(value, value.Length, static text => ComputeEvidenceSeriesKey(text));
+    }
 
+    private static string ComputeEvidenceSeriesKey(string value)
+    {
         string computed;
         if (TrySimpleEvidenceSeriesKeyFastPath(value, out var simpleKey))
             computed = simpleKey;
@@ -345,8 +347,6 @@ internal static partial class AIrhythmRecommendationEngine
             }
         }
 
-        if (SharedEvidenceSeriesKeys.Count < SharedTitleTransformCacheLimit)
-            SharedEvidenceSeriesKeys.TryAdd(value, computed);
         return computed;
     }
 
@@ -1211,7 +1211,17 @@ internal static partial class AIrhythmRecommendationEngine
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
 
+    private static readonly AIrhythmTitleTransformCache<(string Text, bool AlreadyNormalized), CanonicalTitleParts>
+        CanonicalTitlePartsCache = new();
+
     private static CanonicalTitleParts ParseCanonicalTitleParts(string? value, bool alreadyNormalized = false)
+    {
+        var text = value ?? string.Empty;
+        return CanonicalTitlePartsCache.GetOrAdd((text, alreadyNormalized), text.Length,
+            static key => ParseCanonicalTitlePartsCore(key.Text, key.AlreadyNormalized));
+    }
+
+    private static CanonicalTitleParts ParseCanonicalTitlePartsCore(string? value, bool alreadyNormalized)
     {
         if (string.IsNullOrWhiteSpace(value))
             return new(string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, string.Empty,
@@ -2228,6 +2238,7 @@ internal static partial class AIrhythmRecommendationEngine
         return true;
     }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     internal static (string NormalizedTitle, string Stem, int Value) GetNumericParenthesizedDiagnosticParts(string? title)
     {
         if (string.IsNullOrWhiteSpace(title))
@@ -2239,6 +2250,7 @@ internal static partial class AIrhythmRecommendationEngine
 
         return (normalized, stem, value);
     }
+#endif
 
     private static bool TryParseTrailingParenthesizedNumber(string? title, out string stem, out int value)
     {

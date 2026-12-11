@@ -4,8 +4,11 @@ internal static partial class AIrhythmRecommendationEngine
 {
     private static AIrhythmRecommendation[] GetOrBuildScoreResult(
         AIrhythmRuntimeSnapshot snapshot,
-        AIrhythmEvidenceIdentityContext identityContext)
+        AIrhythmEvidenceIdentityContext identityContext,
+        IReadOnlyList<AIrhythmInterestSignal> interestSignals)
     {
+        // All render consumers use one authoritative interest read. Include its full contents in score reuse.
+        var interestFingerprint = JsonSerializer.Serialize(interestSignals);
         var identityFingerprint = BuildEvidenceIdentityFingerprint(identityContext);
         lock (ScoreResultCacheGate)
         {
@@ -13,6 +16,7 @@ internal static partial class AIrhythmRecommendationEngine
             if (ReferenceEquals(CachedScoreSnapshot, snapshot)
                 && CachedScoreExternalEvidenceGeneration == externalEvidenceGeneration
                 && string.Equals(CachedScoreIdentityFingerprint, identityFingerprint, StringComparison.Ordinal)
+                && string.Equals(CachedScoreInterestFingerprint, interestFingerprint, StringComparison.Ordinal)
                 && CachedScoreRecommendations is not null)
             {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -22,7 +26,7 @@ internal static partial class AIrhythmRecommendationEngine
                 return CachedScoreRecommendations;
             }
 
-            var scored = Score(snapshot, identityContext)
+            var scored = Score(snapshot, identityContext, interestSignals)
                 .OrderByDescending(x => x.Score)
                 .ThenBy(x => x.Start)
                 .ToArray();
@@ -35,6 +39,7 @@ internal static partial class AIrhythmRecommendationEngine
                 CachedScoreSnapshot = snapshot;
                 CachedScoreExternalEvidenceGeneration = completedGeneration;
                 CachedScoreIdentityFingerprint = identityFingerprint;
+                CachedScoreInterestFingerprint = interestFingerprint;
                 CachedScoreRecommendations = scored;
             }
             else
@@ -42,6 +47,7 @@ internal static partial class AIrhythmRecommendationEngine
                 CachedScoreSnapshot = null;
                 CachedScoreExternalEvidenceGeneration = -1;
                 CachedScoreIdentityFingerprint = string.Empty;
+                CachedScoreInterestFingerprint = string.Empty;
                 CachedScoreRecommendations = null;
                 CachedCalibrationCandidates = new();
             }
@@ -846,18 +852,9 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmRuntimeSnapshot snapshot,
         AIrhythmEvidenceIdentityContext identityContext,
         IReadOnlyDictionary<int, TvAirKeywordRuleDto> rulesById,
-        IReadOnlyDictionary<int, TvAirKeywordRuleDto> activeSearchCastRulesById)
+        IReadOnlyDictionary<int, TvAirKeywordRuleDto> activeSearchCastRulesById,
+        IReadOnlyList<AIrhythmInterestSignal> interestSignals)
     {
-        // Only a single confirmed work for a given observation ID may authorize correction of old learned
-        // contributions. Reused reservation IDs with conflicting works are deliberately left untouched.
-        var excludedReservationOrigins = snapshot.ReservationRecords
-            .Concat(AIrhythmDataState.GetExcludedHistoricalReservationOrigins())
-            .Where(AIrhythmPreferenceOriginPolicy.IsExcludedReservation)
-            .Where(x => !string.IsNullOrWhiteSpace(x.ReservationId))
-            .Select(x => (Id: $"reservation:{x.ReservationId}", Work: CanonicalEvidenceFacts(x, identityContext).WorkKey))
-            .GroupBy(x => x.Id, StringComparer.Ordinal)
-            .Where(g => g.Select(x => x.Work).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
-            .ToDictionary(g => g.Key, g => g.First().Work, StringComparer.Ordinal);
         var userModelReservations = snapshot.ReservationRecords
             .Where(AIrhythmDataState.IsUsefulReservation)
             .Where(x => !AIrhythmPreferenceOriginPolicy.IsExcludedReservation(x))
@@ -866,9 +863,15 @@ internal static partial class AIrhythmRecommendationEngine
         var eventByIdentity = BuildReservationEventLookup(snapshot, userModelReservations);
         var observations = new List<AIrhythmUserModelObservation>();
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var baseEligibleReservations = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var contributorOnlyReservations = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var provenanceDeferredReservations = 0;
+#endif
         foreach (var reservation in userModelReservations)
         {
             var reservationFacts = CanonicalEvidenceFacts(reservation, identityContext);
@@ -911,13 +914,20 @@ internal static partial class AIrhythmRecommendationEngine
                 || (matchedEvent is not null && TitleEvidence(matchedEvent.Title, identityContext).Form == "promotion");
             var preferenceWeights = PreferenceWeightsForReservation(reservation, rulesById);
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             if (axes.HasBaseAxis) baseEligibleReservations++;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             if (!axes.HasBaseAxis && contributors.Count > 0) contributorOnlyReservations++;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             if (!axes.HasBaseAxis && contributors.Count == 0) provenanceDeferredReservations++;
+#endif
 
-            // Each airing remains a durable fact. The originating rule is one preference
-            // decision, so its aggregate learning weight is cohort-balanced at ingestion.
-            var observationId = $"reservation:{reservation.ReservationId}";
+            // Current bookings and admitted recording facts support observations.
+            // Each automatic rule contributes a cohort-balanced preference weight.
+            var observationId = AIrhythmDataState.ReservationLearningIdentity(reservation);
+            if (observationId.Length == 0) continue;
             observations.Add(new AIrhythmUserModelObservation(
                 observationId,
                 reservationFacts.WorkKey,
@@ -940,7 +950,6 @@ internal static partial class AIrhythmRecommendationEngine
                 EvidenceCohortKey: AIrhythmPreferenceOriginPolicy.AutomatedEvidenceCohort(reservation)));
         }
 
-        var interestSignals = AIrhythmDataState.GetInterestSignals();
         foreach (var signal in interestSignals)
         {
             var service = new AIrhythmServiceIdentity(signal.NetworkId, signal.TransportStreamId, signal.ServiceId);
@@ -984,7 +993,7 @@ internal static partial class AIrhythmRecommendationEngine
         foreach (var (aliasKey, canonical) in identityContext.WorkAliases)
             verifiedWorkAliases.TryAdd($"{aliasKey.ServiceIdentity}|{aliasKey.WorkKey}", canonical);
         return AIrhythmDataState.ObserveLearnedUserModel(
-            observations, excludedReservationOrigins, verifiedWorkAliases);
+            observations, verifiedWorkAliases, snapshot);
     }
 
     private static double MaxLearnedWeight(Dictionary<string, double>? weights)
@@ -1265,7 +1274,8 @@ internal static partial class AIrhythmRecommendationEngine
             + availabilityPriorMass * Math.Clamp(availableGenreFrequency, 0.0d, 1.0d))
            / Math.Max(double.Epsilon, observedTotalWeight + availabilityPriorMass);
 
-    private static IReadOnlyList<AIrhythmRecommendation> Score(AIrhythmRuntimeSnapshot snapshot, AIrhythmEvidenceIdentityContext identityContext)
+    private static IReadOnlyList<AIrhythmRecommendation> Score(AIrhythmRuntimeSnapshot snapshot, AIrhythmEvidenceIdentityContext identityContext,
+        IReadOnlyList<AIrhythmInterestSignal> interestSignals)
     {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var scoreAllocatedStart = GC.GetAllocatedBytesForCurrentThread();
@@ -1284,7 +1294,9 @@ internal static partial class AIrhythmRecommendationEngine
         var numericServiceReservationWeights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var numericServiceAutomatedReservationWeights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var numericLocalValuesByService = identityContext.NumericLocalValuesByService;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var localWorkAliases = identityContext.WorkAliases;
+#endif
         var ruleIndices = BuildScoringRuleIndices(snapshot.KeywordRules);
         var rulesById = ruleIndices.EnabledById;
         var reservationById = BuildLatestReservationIndex(snapshot.ReservationRecords);
@@ -1296,20 +1308,29 @@ internal static partial class AIrhythmRecommendationEngine
         var scoreSetupAfterLocalEvidence = GC.GetAllocatedBytesForCurrentThread();
         var localEvidenceShadowRows = new List<AIrhythmLocalEvidenceShadowRow>();
 #endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var parenthesizedWorkSequenceCandidates = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var parenthesizedWorkHistoryBridges = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var parenthesizedWorkReservationBridges = 0;
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var numericHistoryBridgeSamples = new List<string>();
+#endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var numericReservationBridgeSamples = new List<string>();
+#endif
         var historyEvidence = GetHistoryEvidence(snapshot.History, identityContext);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var scoreSetupAfterHistory = GC.GetAllocatedBytesForCurrentThread();
 #endif
         var genreCounts = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var genreTotalCount = 0.0d;
-        var interestSignals = AIrhythmDataState.GetInterestSignals();
         var now = DateTimeOffset.Now;
-        var learnedUserModel = BuildOrUpdateLearnedUserModel(snapshot, identityContext, rulesById, ruleIndices.SearchCastById);
+        var learnedUserModel = BuildOrUpdateLearnedUserModel(snapshot, identityContext, rulesById, ruleIndices.SearchCastById, interestSignals);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var scoreSetupAfterLearnedModel = GC.GetAllocatedBytesForCurrentThread();
 #endif
@@ -1329,9 +1350,6 @@ internal static partial class AIrhythmRecommendationEngine
         // 保存・読込 — The service is part of this key: identical EPG text on different services may match different
         // SearchCast rules. Cache lives for this Score call only.
         var contributorKeysByEventContent = new Dictionary<ContributorEventCacheKey, IReadOnlyList<string>>();
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        AIrhythmDataState.ReportEvidenceCalibrationMemory();
-#endif
         var learnedUserModelMaturity = learnedUserModel.EffectiveEvidenceCount <= 0
             ? 0.0d
             : learnedUserModel.EffectiveEvidenceCount / (learnedUserModel.EffectiveEvidenceCount + 100.0d);
@@ -1692,16 +1710,18 @@ internal static partial class AIrhythmRecommendationEngine
                 && TryGetNumericParenthesizedStemEvidenceKey(item.Title, out var numericStemKey)
                 && TryGetNumericParenthesizedServiceEvidenceKey(item.Title, ServiceIdentityOf(item), out var numericServiceKey))
             {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 parenthesizedWorkSequenceCandidates++;
+#endif
                 var numericHistoryCount = FindSeriesEvidence(numericServiceHistoryCounts, numericServiceKey);
                 if (numericHistoryCount > historySeriesCount)
                 {
                     historySeriesCount = numericHistoryCount;
                     usedNumericHistoryBridge = numericHistoryCount > 0;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     if (usedNumericHistoryBridge)
                     {
                         parenthesizedWorkHistoryBridges++;
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         if (numericHistoryBridgeSamples.Count < 8)
                         {
                             var candidateParts = GetNumericParenthesizedDiagnosticParts(item.Title);
@@ -1719,8 +1739,8 @@ internal static partial class AIrhythmRecommendationEngine
                                     $"candidate={item.Title} candidateValue={candidateParts.Value} stem={candidateParts.Stem} candidateService={candidateService} source={source.ProgramTitle} sourceValue={sourceParts.Value} sourceService={source.ServiceIdentity} sameService={sameService} reason=probable_local_sequence_and_history_stem_evidence");
                             }
                         }
-#endif
                     }
+#endif
                 }
 
                 var numericReservationWeight = FindSeriesEvidence(numericServiceReservationWeights, numericServiceKey);
@@ -1728,10 +1748,10 @@ internal static partial class AIrhythmRecommendationEngine
                 {
                     reservationSeriesWeight = numericReservationWeight;
                     usedNumericReservationBridge = numericReservationWeight > 0;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     if (usedNumericReservationBridge)
                     {
                         parenthesizedWorkReservationBridges++;
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         if (numericReservationBridgeSamples.Count < 8)
                         {
                             var candidateParts = GetNumericParenthesizedDiagnosticParts(item.Title);
@@ -1753,8 +1773,8 @@ internal static partial class AIrhythmRecommendationEngine
                                     $"candidate={item.Title} candidateValue={candidateParts.Value} stem={candidateParts.Stem} candidateService={candidateService} source={source.ProgramTitle} sourceValue={sourceParts.Value} sourceService={sourceService} sameService={sameService} reason=probable_local_sequence_and_reservation_stem_evidence");
                             }
                         }
-#endif
                     }
+#endif
                 }
 
                 automatedReservationSeriesWeight = Math.Max(

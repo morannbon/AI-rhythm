@@ -28,6 +28,7 @@ internal static partial class AIrhythmDataState
     private static ITvAirPluginRuntimeContext? _runtimeContext;
     private static readonly List<IDisposable> EventSubscriptions = new();
     private static AIrhythmRuntimeSnapshot? _cachedSnapshot;
+    private static VerifiedHostSnapshot? _verifiedHostSnapshot;
     // 保存・読込 — Retain the last fully successful runtime snapshot across ordinary invalidations. It is used
     // only as a short-lived display fallback when Host snapshot capture races with an authoritative data
     // update; it is never cached as the new generation.
@@ -49,7 +50,6 @@ internal static partial class AIrhythmDataState
     private const int ExternalLookupProbeLimit = 32;
     private static IReadOnlyList<TvAirReservationDto> _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
     private static bool _verifiedReservationHistoryLoaded;
-    private static readonly HashSet<string> UsageCountedReservationKeys = new(StringComparer.Ordinal);
     private static AIrhythmUsageTotals _usageTotals;
     private static bool _usageTotalsInitialized;
     private static bool _usageTotalsDirty;
@@ -145,9 +145,7 @@ internal static partial class AIrhythmDataState
     private const int LearnedUserModelSchemaVersion = 1;
     private const int ContributorLogicVersion = 7;
     private const int BasePreferenceLogicVersion = 5;
-    private const string EvidenceCalibrationStorageKey = "evidenceCalibration-v1";
-    private const int EvidenceCalibrationSchemaVersion = 2;
-    private const int EvidenceCalibrationSeenLimit = 5000;
+    private const string RetiredCalibrationStorageKey = "evidenceCalibration-v1";
     private const string NormalizationLearnerStorageNamespace = "normalizationLearnerShadow";
     private const string NormalizationLearnerStorageKey = "memory-v1";
     private const int NormalizationLearnerMemorySchemaVersion = 1;
@@ -276,18 +274,19 @@ internal static partial class AIrhythmDataState
                 try { subscription.Dispose(); } catch { }
             }
             EventSubscriptions.Clear();
+            LoadRecoveryOrigins(context);
             _runtimeContext = context;
             ClearLearnedUserModelReadCache();
             AIrhythmRecommendationEngine.ClearContributorMetadataCache();
             AIrhythmRecommendationEngine.ClearNormalizationStructuralCandidates();
             _cachedSnapshot = null;
+            _verifiedHostSnapshot = null;
             _lastSuccessfulSnapshot = null;
             _externalLookupCapability = null;
             _usageTotals = default;
             _usageTotalsInitialized = false;
             _usageTotalsDirty = false;
             UsageCountedRecordingKeys.Clear();
-            UsageCountedReservationKeys.Clear();
             _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
             _verifiedReservationHistoryLoaded = false;
             _usageRecordingAccountingStart = default;
@@ -338,6 +337,7 @@ internal static partial class AIrhythmDataState
                 Initialize(context);
         }
         EnsureUsageTotalsInitialized(context);
+        RemoveRetiredCalibration(context);
         RefreshExternalLookupCapability();
     }
 
@@ -351,10 +351,14 @@ internal static partial class AIrhythmDataState
             }
             EventSubscriptions.Clear();
             _runtimeContext = null;
+            RecoveryOrigins.Clear();
+            RecoveryOriginsDirty.Clear();
+            ReindexRecoveryOrigins();
             ClearLearnedUserModelReadCache();
             AIrhythmRecommendationEngine.ClearContributorMetadataCache();
             AIrhythmRecommendationEngine.ClearNormalizationStructuralCandidates();
             _cachedSnapshot = null;
+            _verifiedHostSnapshot = null;
             _lastSuccessfulSnapshot = null;
             _externalLookupCapability = null;
             ExternalEvidenceCache.Clear();
@@ -365,7 +369,6 @@ internal static partial class AIrhythmDataState
             _usageTotalsInitialized = false;
             _usageTotalsDirty = false;
             UsageCountedRecordingKeys.Clear();
-            UsageCountedReservationKeys.Clear();
             _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
             _verifiedReservationHistoryLoaded = false;
             _usageRecordingAccountingStart = default;
@@ -421,18 +424,16 @@ internal static partial class AIrhythmDataState
 
         if (!TryReadUsageCounterState(context, out var stored)) return;
         var cutoff = GetDataResetCutoff(context);
-        var isCurrent = stored?.Version == 3;
+        var isCurrent = stored?.Version is 3 or 4;
         var existingCounted = new HashSet<string>(StringComparer.Ordinal);
-        var existingReservations = new HashSet<string>(StringComparer.Ordinal);
         var recordingTotal = isCurrent ? stored!.RecordingTotal : 0L;
-        var reservationTotal = isCurrent ? stored!.ReservationTotal : 0L;
+        var reservationTotal = 0L;
         var accountingStart = isCurrent ? stored!.RecordingAccountingStart!.Value
             : cutoff ?? DateTimeOffset.MinValue;
 
         if (isCurrent)
         {
             existingCounted.UnionWith(stored!.CountedRecordingKeys ?? Array.Empty<string>());
-            existingReservations.UnionWith(stored.CountedReservationKeys ?? Array.Empty<string>());
         }
         else
         {
@@ -461,15 +462,7 @@ internal static partial class AIrhythmDataState
                 foreach (var fact in RecordingFacts.Values.Where(IsAdmittedRecordingFact))
                     existingCounted.Add(UsageRecordingLedgerKey(fact.Identity));
             }
-            foreach (var reservation in allReservations)
-            {
-                if (!AIrhythmPreferenceOriginPolicy.AllowsReservation(reservation)
-                    || cutoff is not null && reservation.CreatedAt < cutoff.Value)
-                    continue;
-                existingReservations.Add(UsageReservationLedgerKey(reservation));
-            }
             recordingTotal = existingCounted.Count;
-            reservationTotal = existingReservations.Count;
         }
 
         lock (Gate)
@@ -479,14 +472,12 @@ internal static partial class AIrhythmDataState
             _usageRecordingAccountingStart = accountingStart;
             UsageCountedRecordingKeys.Clear();
             UsageCountedRecordingKeys.UnionWith(existingCounted);
-            UsageCountedReservationKeys.Clear();
-            UsageCountedReservationKeys.UnionWith(existingReservations);
             _usageRecordingLedgerRevision = 0;
             _usageTotalsInitialized = true;
         }
         PersistUsageCounterState(context);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        WriteDeveloperLog($"usage totals initialized recordingTotal={recordingTotal} reservationTotal={reservationTotal} policy=verified_non_program_origins_only version=3 previousVersion={stored?.Version ?? 0} unverifiedLegacyExcluded=True");
+        WriteDeveloperLog($"usage totals initialized recordingTotal={recordingTotal} reservationTotal={reservationTotal} policy=verified_non_program_origins_only version=4 previousVersion={stored?.Version ?? 0} unverifiedLegacyExcluded=True");
 #endif
     }
 

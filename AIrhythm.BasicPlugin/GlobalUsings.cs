@@ -1,5 +1,4 @@
 // 処理条件 — One compiler-visible import authority shared by the plugin source modules.
-global using System.Collections.Concurrent;
 global using System.Globalization;
 global using System.Reflection;
 global using System.Security.Cryptography;

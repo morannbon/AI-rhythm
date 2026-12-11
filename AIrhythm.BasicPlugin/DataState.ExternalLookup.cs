@@ -332,7 +332,9 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
                 NumericClass = AIrhythmRecommendationEngine.ClassifyNumericParenthesizedSuffix(item.Title, numericLocalSequenceCounts),
                 NumericContext = AIrhythmRecommendationEngine.GetNumericParenthesizedProbeContext(item.Title, numericLocalValues),
                 StrongLocalSequence = AIrhythmRecommendationEngine.IsCorroboratedParenthesizedWorkSequence(item, numericLocalValuesByService),
-                NumericDiagnostic = AIrhythmRecommendationEngine.GetNumericParenthesizedDiagnosticParts(item.Title)
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                NumericDiagnostic = AIrhythmRecommendationEngine.GetNumericParenthesizedDiagnosticParts(item.Title),
+#endif
             })
             .Where(item => item.Need.Needed && item.Queries.Count > 0)
             .SelectMany(item => item.Queries.Select(query => new
@@ -346,7 +348,9 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
                 item.NumericClass,
                 item.NumericContext,
                 item.StrongLocalSequence,
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 item.NumericDiagnostic,
+#endif
                 Query = query,
                 SearchQuery = BuildExternalProviderSearchQuery(
                     query,
@@ -404,7 +408,9 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
                 var numericClass = AIrhythmRecommendationEngine.ClassifyNumericParenthesizedSuffix(item.Title, numericLocalSequenceCounts);
                 var numericContext = AIrhythmRecommendationEngine.GetNumericParenthesizedProbeContext(item.Title, numericLocalValues);
                 var strongLocalSequence = AIrhythmRecommendationEngine.IsCorroboratedParenthesizedWorkSequence(item, numericLocalValuesByService);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var numericDiagnostic = AIrhythmRecommendationEngine.GetNumericParenthesizedDiagnosticParts(item.Title);
+#endif
                 var signal = GetExternalUserIntentSignal(item, snapshot, identityContext);
                 var searchQuery = BuildPrimaryExternalWorkSearchQuery(item, numericClass, strongLocalSequence, containerParts);
                 return new
@@ -418,7 +424,9 @@ var identityContext = AIrhythmRecommendationEngine.BuildEvidenceIdentityContext(
                     NumericClass = numericClass,
                     NumericContext = numericContext,
                     StrongLocalSequence = strongLocalSequence,
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     NumericDiagnostic = numericDiagnostic,
+#endif
                     Query = searchQuery,
                     SearchQuery = searchQuery,
                     Priority = signal.Priority

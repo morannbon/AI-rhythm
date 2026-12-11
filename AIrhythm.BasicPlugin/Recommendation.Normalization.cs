@@ -22,6 +22,7 @@ internal static partial class AIrhythmRecommendationEngine
     private static AIrhythmRuntimeSnapshot? CachedScoreSnapshot;
     private static long CachedScoreExternalEvidenceGeneration = -1;
     private static string CachedScoreIdentityFingerprint = string.Empty;
+    private static string CachedScoreInterestFingerprint = string.Empty;
     private static AIrhythmRecommendation[]? CachedScoreRecommendations;
     private static Dictionary<AIrhythmCalibrationEventKey, AIrhythmEvidenceCalibrationCandidate> CachedCalibrationCandidates = new();
     private static readonly Dictionary<AIrhythmCalibrationEventKey, (AIrhythmEvidenceCalibrationCandidate Candidate, DateTimeOffset CapturedAt)> PendingPreChoiceCalibrationCandidates = new();
@@ -172,12 +173,25 @@ internal static partial class AIrhythmRecommendationEngine
     {
         // 作品識別 — The learner may promote canonical aliases. Build only the post-learner identity projection: the
         // pre-learner projection had no consumer except a diagnostic line.
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var renderStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var normalizationLearnerShadow = RunNormalizationLearnerShadow(snapshot);
-        var identityContext = BuildEvidenceIdentityContext(snapshot);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var learnerFinished = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+        var identityContext = BuildEvidenceIdentityContext(snapshot, normalizationLearnerShadow.PersistedTitles, normalizationLearnerShadow.PersistedPromotions);
+        var interestSignals = AIrhythmDataState.GetInterestSignals();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var identityFinished = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog($"COMMON_EVIDENCE_CANONICAL_CONTEXT numericServices={identityContext.NumericLocalValuesByService.Count} numericEvidenceServices={identityContext.NumericEvidenceValuesByService.Count} workAliases={identityContext.WorkAliases.Count} externalCanonicalTitles={identityContext.ExternalCanonicalTitles.Count} normalizationPromotions={identityContext.NormalizationPromotions.Count} consumers=score,localEvidence,selection,dashboard,discovery,search,interest,externalUserIntent workIdentity=canonical_single_source genre=NormalizeGenre terms=Tokens service=ServiceIdentity hour=canonical_hour timeBand=CanonicalTimeBand");
 #endif
-        var allRecommendations = GetOrBuildScoreResult(snapshot, identityContext);
+        var allRecommendations = GetOrBuildScoreResult(snapshot, identityContext, interestSignals);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var scoreFinished = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         // 推薦・学習 — A promotional EPG event must remain searchable and recordable by the user, but it is not a
         // substantive programme recommendation. Apply the canonical derivative role *before* the common
         // selection for every recommendation shelf. No per-shelf PR rule and no loss of manually searchable
@@ -204,8 +218,8 @@ internal static partial class AIrhythmRecommendationEngine
 #endif
         var cards = string.Join(string.Empty, recommendations.Select(item => RenderCard(context, item, snapshot)));
         var charts = BuildCharts(snapshot, identityContext);
-        var discovery = BuildDiscovery(context, snapshot, recommendationEligible, recommendationDiscoveryPool, identityContext);
-        var search = BuildRhythmSearch(context, snapshot, allRecommendations, rawRhythmQuery, identityContext);
+        var discovery = BuildDiscovery(context, snapshot, recommendationEligible, recommendationDiscoveryPool, identityContext, interestSignals);
+        var search = BuildRhythmSearch(context, snapshot, allRecommendations, rawRhythmQuery, identityContext, interestSignals);
         var message = recommendations.Length > 0
             ? "<div id=\"message\" class=\"message\" hidden></div>"
             : $"<div id=\"message\" class=\"message\">{AIrhythmHtml.Encode(snapshot.Ready ? "条件に合う候補がありません。" : snapshot.Error)}</div>";
@@ -219,6 +233,10 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmDataState.WriteDeveloperLog($"LOCAL_WORK_KEY_ALLOCATION_DETAIL canonicalHits={identityContext.CanonicalLocalWorkKeyHitCalls} canonicalHitBytes={identityContext.CanonicalLocalWorkKeyHitBytes} canonicalMisses={identityContext.CanonicalLocalWorkKeyMissCalls} canonicalMissBytes={identityContext.CanonicalLocalWorkKeyMissBytes} canonicalTotalBytes={identityContext.CanonicalLocalWorkKeyHitBytes + identityContext.CanonicalLocalWorkKeyMissBytes} scope=canonical_facts_across_render_snapshot allocationScope=current_thread_exact measurement=existing_outer_probe_no_extra_gc_probe cacheBranch=miss_counter_delta semantics=unchanged");
         AIrhythmDataState.WriteDeveloperLog($"LOCAL_EPISODE_IDENTITY_CACHE hits={identityContext.LocalEpisodeIdentityCacheHits} misses={identityContext.LocalEpisodeIdentityCacheMisses} cached={identityContext.LocalEpisodeIdentities.Count} scope=single_render_snapshot key=title_plus_service negativeResultsCached=True continuityTimeComparisonCached=False semantics=unchanged");
 #endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var renderFinished = System.Diagnostics.Stopwatch.GetTimestamp();
+        AIrhythmDataState.WriteDeveloperLog($"RENDER_PHASE_TIMING learnerMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, learnerFinished).TotalMilliseconds:0} identityMs={System.Diagnostics.Stopwatch.GetElapsedTime(learnerFinished, identityFinished).TotalMilliseconds:0} scoreMs={System.Diagnostics.Stopwatch.GetElapsedTime(identityFinished, scoreFinished).TotalMilliseconds:0} presentationMs={System.Diagnostics.Stopwatch.GetElapsedTime(scoreFinished, renderFinished).TotalMilliseconds:0} totalMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, renderFinished).TotalMilliseconds:0} scope=server_build");
+#endif
         return new(cards, charts, discovery, search, message, status);
     }
 
@@ -230,8 +248,14 @@ internal static partial class AIrhythmRecommendationEngine
     }
 
     private sealed record NormalizationLearnerShadowModel(
-        HashSet<string> ObservedComparableTitles,
-        NormalizationLearnerShadowRow[] Rows);
+        IReadOnlyList<string>? PersistedTitles,
+        IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry>? PersistedPromotions)
+    {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        internal HashSet<string> ObservedComparableTitles { get; init; } = new(StringComparer.Ordinal);
+        internal NormalizationLearnerShadowRow[] Rows { get; init; } = Array.Empty<NormalizationLearnerShadowRow>();
+#endif
+    }
 
     private sealed record NormalizationLearnerShadowRow(
         NormalizationLearnerProposalKind Kind,
@@ -444,7 +468,7 @@ internal static partial class AIrhythmRecommendationEngine
             .Where(x => x.Length >= 6)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
-        var observationDays = AIrhythmDataState.ObserveNormalizationLearnerTitles(currentSource);
+        var observationDays = AIrhythmDataState.ObserveNormalizationLearnerTitles(currentSource, out var persistedTitles);
         var source = currentSource
             .Concat(observationDays.Keys)
             .Distinct(StringComparer.Ordinal)
@@ -456,14 +480,19 @@ internal static partial class AIrhythmRecommendationEngine
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_LEARNER_SHADOW result=NO_DATA titles={source.Length} productionMutation=False persistence=False");
             #endif
-            return new NormalizationLearnerShadowModel(currentSource.ToHashSet(StringComparer.Ordinal), Array.Empty<NormalizationLearnerShadowRow>());
+            return new NormalizationLearnerShadowModel(persistedTitles, null)
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                { ObservedComparableTitles = currentSource.ToHashSet(StringComparer.Ordinal) }
+#endif
+                ;
         }
 
         var structural = GetNormalizationStructuralCandidates(source);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var prefixRows = structural.Prefix;
         var coreRows = structural.Recurring;
         var numericStableRows = structural.Numeric;
-        var generatedRows = structural.Combined;
+#endif
         var assessedRows = GetOrAssessNormalizationLearnerRows(structural, observationDays);
         var externalStructuralHistory = AIrhythmDataState.GetNormalizationLearnerExternalStructuralSupport(
             assessedRows.Select(x => (HypothesisKey: $"{x.Kind}:{x.LearnedWork}", LearnedWork: x.LearnedWork)));
@@ -480,6 +509,7 @@ internal static partial class AIrhythmRecommendationEngine
                 x.Confidence, x.RoleFitness, x.RelationToCurrent, x.DistinctCanonicalWorks)));
         var rows = ApplyNormalizationLearnerHypothesisHistory(longTermRows, hypothesisHistory);
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var selected = rows
             .OrderByDescending(x => string.Equals(x.Decision, "validated", StringComparison.Ordinal))
             .ThenByDescending(x => x.Confidence)
@@ -537,10 +567,8 @@ internal static partial class AIrhythmRecommendationEngine
         var longTermStable = rows.Count(x => string.Equals(x.LongTermStage, "stable", StringComparison.Ordinal));
         var longTermDrifting = rows.Count(x => string.Equals(x.LongTermStage, "drifting", StringComparison.Ordinal));
 
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog(
             $"NORMALIZATION_LEARNER_QUALITY_SUMMARY result=OBSERVED rows={rows.Length} meanQuality={meanPopulationQuality:0.000} riskRows={qualityRiskRows} validatedRiskRows={validatedQualityRiskRows} issueGroups=[{string.Join(",", qualityGroups)}] evaluator=population_structure_self_assessment feedback=roleFitness+confidence+decision hypothesisFeedback=True titleSpecificTracking=False productionMutation=False canonicalMutation=False scoreMutation=False evidenceMutation=False");
-        #endif
 
         foreach (var row in rows
             .Where(x => !string.Equals(x.QualityIssue, "none", StringComparison.Ordinal))
@@ -548,25 +576,20 @@ internal static partial class AIrhythmRecommendationEngine
             .ThenBy(x => x.PopulationQuality)
             .Take(24))
         {
-            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             AIrhythmDataState.WriteDeveloperLog(
                 $"NORMALIZATION_LEARNER_QUALITY_SAMPLE issue={row.QualityIssue} kind={row.Kind} learnedWork={row.LearnedWork} populationQuality={row.PopulationQuality:0.000} collisionRate={row.CollisionRate:0.000} numericSuffixRate={row.NumericBoundaryResidueRate:0.000} boundaryIntrusionScore={row.BoundaryIntrusionScore:0.000} learnedBoundaryTokenScore={row.LearnedBoundaryTokenScore:0.000} boundaryLeftFamilies={row.LearnedBoundaryLeftFamilies} boundaryRoleContrast={row.BoundaryRoleContrast:0.000} shorterChallengerSupport={row.ShorterChallengerSupport:0.000} externalStructuralSupport={row.ExternalStructuralSupport:0.000} externalProviderReliability={row.ExternalProviderReliability:0.000} externalProviders={row.ExternalProviderCount} externalEvidence={row.ExternalEvidenceCount} externalStage={row.ExternalStructuralStage} longTermDays={row.LongTermObservationDays} longTermReliability={row.LongTermReliability:0.000} longTermConsistency={row.LongTermConsistency:0.000} longTermStage={row.LongTermStage} decision={row.Decision} relationToCurrent={row.RelationToCurrent} currentWorkSample={row.CurrentWorkSample} rawSample={row.RawSample} sampling=population_risk_top24_not_title_watch action=observe_only");
-            #endif
         }
 
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog(
             $"NORMALIZATION_LEARNER_SHADOW result=OBSERVED currentTitles={currentSource.Length} memoryTitles={observationDays.Count} historicalOnlyTitles={historicalOnlyTitles} titles={source.Length} prefixAccepted={prefixRows.Length} recurringCoreAccepted={coreRows.Length} numericStableAccepted={numericStableRows.Length} combined={rows.Length} validated={validatedRows} deferred={deferredRows} rejected={rejectedRows} reported={selected.Count} algorithm=ensemble_prefix_recurring_core_numeric_stable_population_quality_hypothesis_history temporalModel=distinct_observation_days hypothesisModel=multi_day_survival slotModel=variable_left_right_numeric boundaryModel=run_safe+corpus_learned_multiview_role_contrast longTermModel=persistent_daily_feature_statistics_plus_persisted_external_structural_support_no_decision_mutation confidence=structural_x_role_fitness_x_population_quality relationSummary=[{string.Join(",", relationGroups)}] numericSlotRows={numericSlotRows} highConfidenceConflicts={highConfidenceConflicts} maxObservationDays={maxObservationDays} hypothesisSurvivors={survivorHypotheses} hypothesisContested={contestedHypotheses} hypothesisCollecting={collectingHypotheses} hypothesisPersistentReject={persistentRejectedHypotheses} maxHypothesisDays={maxHypothesisDays} longTermTracked={longTermTracked} maxLongTermDays={maxLongTermDays} meanLongTermReliability={meanLongTermReliability:0.000} longTermStable={longTermStable} longTermDrifting={longTermDrifting} productionMutation=strict_promotion_only canonicalMutation=eligible_aliases_only scoreMutation=via_canonical_identity evidenceMutation=via_canonical_identity persistence=learner_plus_promotion_state");
-        #endif
 
         foreach (var row in selected)
         {
-            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             AIrhythmDataState.WriteDeveloperLog(
                 $"NORMALIZATION_LEARNER_CANDIDATE kind={row.Kind} learnedWork={row.LearnedWork} occurrences={row.Occurrences} leftContexts={row.DistinctLeftContexts} rightContexts={row.DistinctRightContexts} numericRightSlotVariants={row.NumericRightSlotVariants} meanCoverage={row.MeanCoverage:0.000} boundaryQuality={row.BoundaryQuality:0.000} roleFitness={row.RoleFitness:0.000} populationQuality={row.PopulationQuality:0.000} collisionRate={row.CollisionRate:0.000} numericSuffixRate={row.NumericBoundaryResidueRate:0.000} boundaryIntrusionScore={row.BoundaryIntrusionScore:0.000} learnedBoundaryTokenScore={row.LearnedBoundaryTokenScore:0.000} boundaryLeftFamilies={row.LearnedBoundaryLeftFamilies} boundaryRoleContrast={row.BoundaryRoleContrast:0.000} shorterChallengerSupport={row.ShorterChallengerSupport:0.000} qualityIssue={row.QualityIssue} longTermDays={row.LongTermObservationDays} longTermReliability={row.LongTermReliability:0.000} longTermConsistency={row.LongTermConsistency:0.000} longTermMeanQuality={row.LongTermMeanPopulationQuality:0.000} longTermMeanCollision={row.LongTermMeanCollisionRate:0.000} longTermMeanBoundaryIntrusion={row.LongTermMeanBoundaryIntrusion:0.000} longTermMeanExternalSupport={row.LongTermMeanExternalSupport:0.000} longTermMeanExternalProviderReliability={row.LongTermMeanExternalProviderReliability:0.000} longTermStage={row.LongTermStage} externalStructuralSupport={row.ExternalStructuralSupport:0.000} externalProviderReliability={row.ExternalProviderReliability:0.000} externalProviders={row.ExternalProviderCount} externalEvidence={row.ExternalEvidenceCount} externalStage={row.ExternalStructuralStage} temporalDays={row.TemporalObservationDays} distinctCanonicalWorks={row.DistinctCanonicalWorks} confidence={row.Confidence:0.000} decision={row.Decision} hypothesisDays={row.HypothesisObservationDays} hypothesisValidatedDays={row.HypothesisValidatedDays} hypothesisDeferredDays={row.HypothesisDeferredDays} hypothesisRejectedDays={row.HypothesisRejectedDays} hypothesisStability={row.HypothesisStability:0.000} hypothesisStage={row.HypothesisStage} relationToCurrent={row.RelationToCurrent} currentWorkSample={row.CurrentWorkSample} rawSample={row.RawSample} action={(IsNormalizationPromotionEligible(row) ? "promotion_eligible" : "observe_only")}");
-            #endif
         }
 
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var promotionStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
@@ -583,12 +606,16 @@ internal static partial class AIrhythmRecommendationEngine
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_LEARNER_PROMOTION_INDEX elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(promotionStarted).TotalMilliseconds:0} sourceTitles={source.Length} eligible={rows.Count(IsNormalizationPromotionEligible)} established={establishedSignals.Count} family={familySignals.Count} signals={promotionSignals.Length} semantics=independent_family_evidence_v1");
 #endif
-        AIrhythmDataState.UpdateNormalizationPromotions(promotionSignals);
+        var persistedPromotions = AIrhythmDataState.UpdateNormalizationPromotions(promotionSignals);
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog($"NORMALIZATION_PROMOTION result=EVALUATED signals={promotionSignals.Length} gate=strict_survivor_or_independent_cross_title_airing_consensus productionMutation=True canonicalMutation=True titleSpecificRules=False");
         #endif
 
-        return new NormalizationLearnerShadowModel(currentSource.ToHashSet(StringComparer.Ordinal), rows);
+        return new NormalizationLearnerShadowModel(persistedTitles, persistedPromotions)
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            { ObservedComparableTitles = currentSource.ToHashSet(StringComparer.Ordinal), Rows = rows }
+#endif
+            ;
     }
 
     private static bool IsNormalizationPromotionEligible(NormalizationLearnerShadowRow row)
@@ -872,6 +899,7 @@ internal static partial class AIrhythmRecommendationEngine
             .ToArray();
     }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     private static void LogNormalizationLearnerDisplayedRecognition(
         IReadOnlyList<AIrhythmRecommendation> recommendations,
         NormalizationLearnerShadowModel model)
@@ -919,17 +947,14 @@ internal static partial class AIrhythmRecommendationEngine
             var hypothesisStage = hasProposal ? best!.HypothesisStage : "-";
             var kind = hasProposal ? best!.Kind.ToString() : "-";
 
-            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             AIrhythmDataState.WriteDeveloperLog(
                 $"NORMALIZATION_LEARNER_RECOGNITION rank={i + 1} observed={wasObserved} state={state} reason={reason} proposalKind={kind} learnedWork={learned} confidence={confidence} roleFitness={roleFitness} temporalDays={temporalDays} hypothesisDays={hypothesisDays} hypothesisStability={hypothesisStability} hypothesisStage={hypothesisStage} currentWork={item.SeriesKey} rawTitle={item.Title} action=observe_or_promote");
-            #endif
         }
 
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog(
             $"NORMALIZATION_LEARNER_RECOGNITION_SUMMARY displayed={limit} observed={observed} proposalGenerated={proposal} deferred={deferred} purpose=distinguish_not_observed_from_data_insufficient productionMutation=strict_promotion_only canonicalMutation=eligible_aliases_only scoreMutation=via_canonical_identity evidenceMutation=via_canonical_identity persistence=learner_plus_promotion_state");
-        #endif
     }
+#endif
 
     // 文字列解析 — The learner's source is sorted with StringComparer.Ordinal. A hypothesis prefix therefore
     // occupies one contiguous range. Locate that range instead of scanning the full historical title corpus
@@ -1922,7 +1947,15 @@ internal static partial class AIrhythmRecommendationEngine
         return values.Count;
     }
 
-    private static string NormalizationLearnerComparableTitle(string value)
+    private static readonly AIrhythmTitleTransformCache<string, string> LearnerComparableTitleCache = new();
+
+    private static string NormalizationLearnerComparableTitle(string? value)
+    {
+        var text = value ?? string.Empty;
+        return LearnerComparableTitleCache.GetOrAdd(text, text.Length, static title => NormalizationLearnerComparableTitleCore(title));
+    }
+
+    private static string NormalizationLearnerComparableTitleCore(string value)
     {
         // The learner may retain the source EPG title for audit, but it must
         // learn the aired work rather than a separately advertised title.

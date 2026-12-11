@@ -7,7 +7,8 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmRuntimeSnapshot snapshot,
         IReadOnlyList<AIrhythmRecommendation> recommendations,
         string? rawQuery,
-        AIrhythmEvidenceIdentityContext identityContext)
+        AIrhythmEvidenceIdentityContext identityContext,
+        IReadOnlyList<AIrhythmInterestSignal> interests)
     {
         var chips = new[]
         {
@@ -32,7 +33,6 @@ internal static partial class AIrhythmRecommendationEngine
         var recentHtml = recent.Count == 0
             ? string.Empty
             : $"<div class='rhythm-recent'><span>最近の探し方</span><div class='rhythm-chips'>{string.Join(string.Empty, recent.Select(x => $"<a class='rhythm-chip rhythm-chip-recent' href='/plugin/{AIrhythmIdentity.Route}?rhythm={Uri.EscapeDataString(x)}#rhythmSearch'>{AIrhythmHtml.Encode(x)}</a>"))}</div></div>";
-        var interests = AIrhythmDataState.GetInterestSignals();
         string RemoveInterestButton(AIrhythmInterestSignal signal)
         {
             var attributes = context.BuildPluginActionAttributes(
@@ -578,7 +578,7 @@ internal static partial class AIrhythmRecommendationEngine
         return $"<article class=\"card\"><div class=\"card-top\"><div>{ProgramTitleElement("strong", item.Title)}<div class=\"meta\">{AIrhythmHtml.Encode(item.ServiceName)}・{item.Start:MM/dd HH:mm}</div></div><span class=\"score\">{item.Score}</span></div><div class=\"reason\">{AIrhythmHtml.Encode(item.Reasons.Count > 0 ? string.Join("、", item.Reasons) : "番組情報から選定")}</div><div class=\"tags\">{string.Join(string.Empty, tags.Select(x => $"<span class=\"tag\">{AIrhythmHtml.Encode(x)}</span>"))}</div><div class=\"card-actions\">{ReserveButton(context, item, snapshot, false)}</div></article>";
     }
 
-    private static string ReserveButton(RuntimeUiRenderContext context, AIrhythmRecommendation item, AIrhythmRuntimeSnapshot snapshot, bool compact)
+    private static string ReserveButton(RuntimeUiRenderContext context, AIrhythmRecommendation item, AIrhythmRuntimeSnapshot snapshot, bool compact, bool recovery = false)
     {
         var identity = item.EventIdentity;
         if (identity is null)
@@ -631,39 +631,17 @@ internal static partial class AIrhythmRecommendationEngine
                 repeatPolicy: "suppressBurst",
                 burstWindowMs: 800);
 
-            var enable = !reservation.IsEnabled || ContainsAny(state, "disabled", "無効");
-            var toggleLabel = enable ? "有効" : "無効";
-            var toggleAttributes = context.BuildPluginActionAttributes(
-                new Dictionary<string, string?>
-                {
-                    ["operation"] = "setReservationEnabled",
-                    ["reservationId"] = reservation.ReservationId,
-                    ["enabled"] = enable ? "true" : "false",
-                    ["refreshAfter"] = "true",
-                    ["preserveScroll"] = "true"
-                },
-                new PluginActionFeedbackOptions
-                {
-                    PendingLabel = enable ? "有効化中" : "無効化中",
-                    SuccessLabel = enable ? "無効" : "有効",
-                    FailureLabel = toggleLabel,
-                    DisableWhileRunning = true,
-                    RestoreOnFailure = true,
-                    KeepUntilRefresh = true
-                },
-                eventName: "click",
-                responseMode: "hostHandled",
-                repeatPolicy: "suppressBurst",
-                burstWindowMs: 800);
-
-            var statusLabel = reservation.HasConflict && reservation.IsEnabled ? "予約済み（競合）" : "予約済み";
-            return $"<span class=\"reservation-status\">{statusLabel}</span><button type=\"button\" class=\"{css} secondary\" aria-label=\"予約取消\" {cancelAttributes}>予約取消</button><button type=\"button\" class=\"{css} secondary\" aria-label=\"予約を{toggleLabel}にする\" {toggleAttributes}>{toggleLabel}</button>";
+            var statusLabel = !reservation.IsEnabled || ContainsAny(state, "disabled", "無効")
+                ? "予約済み（無効）"
+                : reservation.HasConflict ? "予約済み（競合）" : "予約済み";
+            return $"<span class=\"reservation-status\">{statusLabel}</span><button type=\"button\" class=\"{css} secondary\" aria-label=\"予約取消\" {cancelAttributes}>予約取消</button>";
         }
 
         var attributes = context.BuildPluginActionAttributes(
             new Dictionary<string, string?>
             {
                 ["operation"] = "reserve",
+                ["recovery"] = recovery ? "true" : "false",
                 ["networkId"] = identity.NetworkId.ToString(CultureInfo.InvariantCulture),
                 ["transportStreamId"] = identity.TransportStreamId.ToString(CultureInfo.InvariantCulture),
                 ["serviceId"] = identity.ServiceId.ToString(CultureInfo.InvariantCulture),

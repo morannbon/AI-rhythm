@@ -2,7 +2,9 @@ namespace AIrhythm.BasicPlugin;
 
 internal static partial class AIrhythmRecommendationEngine
 {
-    internal static AIrhythmEvidenceIdentityContext BuildEvidenceIdentityContext(AIrhythmRuntimeSnapshot snapshot)
+    internal static AIrhythmEvidenceIdentityContext BuildEvidenceIdentityContext(AIrhythmRuntimeSnapshot snapshot,
+        IReadOnlyList<string>? persistedTitles = null,
+        IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry>? persistedPromotions = null)
     {
         var epgNumeric = BuildNumericParenthesizedLocalSequenceValuesByService(snapshot.Events);
         var numericEvidence = BuildNumericParenthesizedEvidenceValuesByService(snapshot);
@@ -12,12 +14,12 @@ internal static partial class AIrhythmRecommendationEngine
         var numeric = MergeNumericWorkSequenceEvidence(epgNumeric, numericEvidence);
         var aliases = BuildLocalWorkAliases(snapshot, numeric);
         var externalCanonicalTitles = AIrhythmDataState.GetExternalPreEvaluationCanonicalTitles();
-        var normalizationPromotions = AIrhythmDataState.GetNormalizationPromotions();
+        var normalizationPromotions = persistedPromotions ?? AIrhythmDataState.GetNormalizationPromotions();
         var context = new AIrhythmEvidenceIdentityContext(numeric, numericEvidence, aliases, externalCanonicalTitles, normalizationPromotions);
         // Learn descriptive text roles from independent current EPG examples.
         // Every caller of CanonicalWorkKey shares this one assessed snapshot.
         context.QuotedDescriptionRoles = LearnQuotedDescriptionRoles(snapshot.Events.Select(x => x.Title ?? string.Empty)
-            .Concat(AIrhythmDataState.GetNormalizationLearnerObservedTitles()));
+            .Concat(persistedTitles ?? AIrhythmDataState.GetNormalizationLearnerObservedTitles()));
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmDataState.WriteDeveloperLog($"QUOTED_DESCRIPTION_ROLE_LEARNING result=ASSESSED independentDescriptions={context.QuotedDescriptionRoles.IndependentDescriptionWorks} independentContinuations={context.QuotedDescriptionRoles.IndependentContinuationWorks} supportedUnpunctuated={context.QuotedDescriptionRoles.SupportsUnpunctuatedDescription} model=snapshot_corpus_structural_role_evidence training=independent_work_families source=epg_plus_cross_day_title_memory memory=independent_work_hash_v1 storageMutation=learning_evidence_only");
 #endif
@@ -90,11 +92,7 @@ internal static partial class AIrhythmRecommendationEngine
         }
         // Keep the existing canonical parser and precedence intact. Only the repeated
         // result is shared; genre reconciliation still uses the recording/EPG context.
-        var relation = ClassifyDerivedProgramRelation(title);
-        var explicitGenre = relation == AIrhythmDerivedProgramRelation.Promo
-            ? string.Empty : ExplicitProgrammeGenre(title);
-        var form = BroadcastFormFromEvidence(relation, explicitGenre);
-        var evidence = new BroadcastTitleEvidence(relation, explicitGenre, form);
+        var evidence = GetTitleOnlyBroadcastEvidence(key);
         context.BroadcastTitles.Add(key, evidence);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         context.BroadcastTitleMisses++;
@@ -124,13 +122,19 @@ internal static partial class AIrhythmRecommendationEngine
         return "ordinary"; // Ordinary and explicitly marked drama are the same narrative form.
     }
 
+    private static readonly AIrhythmTitleTransformCache<string, BroadcastTitleEvidence> BroadcastTitleEvidenceCache = new();
+
+    private static BroadcastTitleEvidence GetTitleOnlyBroadcastEvidence(string title)
+        => BroadcastTitleEvidenceCache.GetOrAdd(title, title.Length, static text =>
+        {
+            var relation = ClassifyDerivedProgramRelation(text);
+            var explicitGenre = relation == AIrhythmDerivedProgramRelation.Promo
+                ? string.Empty : ExplicitProgrammeGenre(text);
+            return new BroadcastTitleEvidence(relation, explicitGenre, BroadcastFormFromEvidence(relation, explicitGenre));
+        });
+
     private static string BroadcastForm(string? title)
-    {
-        var relation = ClassifyDerivedProgramRelation(title);
-        var explicitGenre = relation == AIrhythmDerivedProgramRelation.Promo
-            ? string.Empty : ExplicitProgrammeGenre(title);
-        return BroadcastFormFromEvidence(relation, explicitGenre);
-    }
+        => GetTitleOnlyBroadcastEvidence(title ?? string.Empty).Form;
 
     private static string BroadcastFormFromEvidence(AIrhythmDerivedProgramRelation relation, string explicitGenre)
         => relation == AIrhythmDerivedProgramRelation.Promo ? "promotion" : explicitGenre switch
@@ -384,11 +388,9 @@ internal static partial class AIrhythmRecommendationEngine
     // 録画実績・復旧 — Pure title transforms are reused across render snapshots. Manual external-evidence refresh
     // invalidates the score snapshot, but it must not force the same title-only normalization and canonical
     // parsing work to allocate again for every EPG row. These caches contain no reservation/history/provider
-    // decision state, so reuse cannot change recommendation semantics. The soft cap prevents long-running
-    // hosts from retaining an unbounded catalogue of old titles.
-    private const int SharedTitleTransformCacheLimit = 24576;
-    private static readonly ConcurrentDictionary<string, string> SharedExternalPreEvaluationTitleKeys = new(StringComparer.Ordinal);
-    private static readonly ConcurrentDictionary<string, string> SharedEvidenceSeriesKeys = new(StringComparer.Ordinal);
+    // decision state, so reuse cannot change recommendation semantics. The bounded LRU evicts old titles during long-running use.
+    private static readonly AIrhythmTitleTransformCache<string, string> SharedExternalPreEvaluationTitleKeys = new();
+    private static readonly AIrhythmTitleTransformCache<string, string> SharedEvidenceSeriesKeys = new();
 
     private static string PreEvaluationTitle(string? title, AIrhythmEvidenceIdentityContext context)
     {
@@ -439,16 +441,9 @@ internal static partial class AIrhythmRecommendationEngine
         var source = title ?? string.Empty;
         if (source.Length == 0)
             return string.Empty;
-        if (SharedExternalPreEvaluationTitleKeys.TryGetValue(source, out var cached))
-            return cached;
-
-        var computed = new string(source.Normalize(NormalizationForm.FormKC)
-            .Where(char.IsLetterOrDigit)
-            .Select(char.ToLowerInvariant)
-            .ToArray());
-        if (SharedExternalPreEvaluationTitleKeys.Count < SharedTitleTransformCacheLimit)
-            SharedExternalPreEvaluationTitleKeys.TryAdd(source, computed);
-        return computed;
+        return SharedExternalPreEvaluationTitleKeys.GetOrAdd(source, source.Length, static text =>
+            new string(text.Normalize(NormalizationForm.FormKC)
+                .Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray()));
     }
 
     private static bool LocalWorkKeyRequiresServiceScope(string value)
@@ -1256,16 +1251,44 @@ internal static partial class AIrhythmRecommendationEngine
     }
 
 
-    // 録画実績・復旧 — A replacement must identify the *same broadcast content*, not just a related Work.
-    // Series episodes use the existing single-episode evidence parser and its snapshot-scoped Work aliases.
-    // Only explicitly identified films can use an unnumbered full-title match: daily programmes and specials
-    // without an episode number cannot prove an identical re-airing from a shared title alone.
-    // 録画実績・復旧 — An episode number identifies one broadcast only within its season/edition.
-    // The canonical Work key is for learning continuity and intentionally omits such variants.
-    // Keep the proven season as a separate recovery-only identity axis; zero means unknown,
-    // not first season. A known season must never match an unspecified one.
+    // 録画実績・復旧 — A recovery identity describes one repeatable broadcast, not a recommendation Work.
+    // Episodes retain their explicit episode/season identity; films retain their whole-title identity.
+    // Unnumbered standalone works require a strict complete title, physical service and broadcast length.
+    // These independent axes are shared by failed recordings, future EPG candidates and verified replacements.
+    // The EPG title alone cannot establish that two regularly changing programmes have the same content.
     internal readonly record struct AIrhythmRecoveryBroadcastIdentity(
-        string Work, string Form, int EpisodeNumber, string CompleteFilmTitle, int SeasonNumber);
+        string Work, string Form, int EpisodeNumber, string CompleteTitle, int SeasonNumber,
+        string ServiceKey = "", int DurationBucket = 0);
+
+    // Exact broadcast length is not part of the Work identity. Use five-minute bins to tolerate
+    // recording margin and EPG rounding while refusing substantially different editions.
+    private static int RecoveryDurationBucket(int durationSeconds)
+        => durationSeconds is >= 1800 and <= 21600
+            ? (durationSeconds + 150) / 300 : 0;
+
+    // A generic recurring programme is not evidence that its next airing repeats the same content.
+    // This is a *category/form* exclusion, never a title, actor or broadcasting-service exception.
+    // Unknown categories remain eligible only when the complete title itself has two substantive segments.
+    private static bool HasStandaloneRecoveryEvidence(string normalizedTitle, string? rawGenre)
+    {
+        var genre = NormalizeGenre(rawGenre);
+        if (genre.Contains("ニュース", StringComparison.Ordinal)
+            || genre.Contains("報道", StringComparison.Ordinal)
+            || genre.Contains("情報", StringComparison.Ordinal)
+            || genre.Contains("ワイドショー", StringComparison.Ordinal)
+            || genre.Contains("バラエティ", StringComparison.Ordinal)
+            || genre.Contains("スポーツ", StringComparison.Ordinal)
+            || genre.Contains("ドラマ", StringComparison.Ordinal)
+            || genre.Contains("アニメ", StringComparison.Ordinal)
+            || genre.Contains("ドキュメンタリー", StringComparison.Ordinal))
+            return false;
+        if (Regex.IsMatch(normalizedTitle,
+                @"(?:ニュース|天気予報|時事|生中継|生放送|LIVE|ライブ)", RegexOptions.IgnoreCase))
+            return false;
+        var pieces = Regex.Split(normalizedTitle.Trim(), @"[\s　]+")
+            .Count(x => CompactIdentity(x).Length >= 3);
+        return genre.Length > 0 || pieces >= 2;
+    }
 
     private static bool TryRecoverySeasonNumber(string title, out int seasonNumber)
     {
@@ -1292,24 +1315,24 @@ internal static partial class AIrhythmRecommendationEngine
 
     internal static bool TryCanonicalRecoveryBroadcastIdentity(
         string? title, string? rawGenre, AIrhythmServiceIdentity service,
-        AIrhythmEvidenceIdentityContext context, out AIrhythmRecoveryBroadcastIdentity identity)
+        AIrhythmEvidenceIdentityContext context, out AIrhythmRecoveryBroadcastIdentity identity,
+        int broadcastDurationSeconds = 0)
     {
         identity = default;
         if (string.IsNullOrWhiteSpace(title)) return false;
         var form = TitleEvidence(title, context).Form;
         if (form == "promotion") return false;
-
         var isFilm = form == "film" || NormalizeGenre(rawGenre) == "映画";
+
+        // One shared gate prevents multi-episode listings from turning into a film or standalone
+        // replay by falling through when an exact single episode cannot be established.
+        var hasEpisodeSyntax = AIrhythmDataState.HasContractedRecoveryEpisodeGroup(title)
+            || AIrhythmDataState.HasRecoveryEpisodeSyntax(title)
+            || AIrhythmDataState.TryRecoveryMultiEpisodeRange(title, out _, out _, out _);
         if (isFilm)
         {
-            // A numbered film or a combined-episode film listing is not a proven standalone replacement.
-            if (AIrhythmDataState.HasContractedRecoveryEpisodeGroup(title)
-                || AIrhythmDataState.HasRecoveryEpisodeSyntax(title)
-                || AIrhythmDataState.TryRecoveryEpisodeKey(title, out _)
-                || AIrhythmDataState.TryRecoveryMultiEpisodeRange(title, out _, out _, out _))
-                return false;
+            if (hasEpisodeSyntax) return false;
             var normalized = StripNonIdentityBroadcastAnnotations(title.Normalize(NormalizationForm.FormKC)).Trim();
-            // Remove the classification *label*, never the film's title, sequel number or edition.
             normalized = Regex.Replace(normalized, @"^映画(?=\s|[:：]|[「『])\s*[:：]?\s*", string.Empty);
             var completeTitle = CompactIdentity(normalized);
             if (completeTitle.Length < 5) return false;
@@ -1317,20 +1340,37 @@ internal static partial class AIrhythmRecommendationEngine
             return true;
         }
 
-        // The recovery journal owns this conservative marker gate. Multi-episode ranges, extra markers,
-        // unnumbered titles and year/edition numbers must not turn into an assumed #N replacement.
-        if (!AIrhythmDataState.TryRecoveryEpisodeKey(title, out var episodeKey)
-            || !TryBuildLocalEpisodeIdentityForContinuityCached(title, service, context, out var episodeIdentity))
+        if (hasEpisodeSyntax)
+        {
+            if (!AIrhythmDataState.TryRecoveryEpisodeKey(title, out var episodeKey)
+                || !TryBuildLocalEpisodeIdentityForContinuityCached(title, service, context, out var episodeIdentity))
+                return false;
+            var hash = episodeKey.LastIndexOf('#');
+            if (hash < 0 || !int.TryParse(episodeKey.AsSpan(hash + 1), NumberStyles.None,
+                    CultureInfo.InvariantCulture, out var number)
+                || number != episodeIdentity.EpisodeNumber || episodeIdentity.WorkKey.Length < 4
+                || !TryRecoverySeasonNumber(title, out var seasonNumber))
+                return false;
+            identity = new AIrhythmRecoveryBroadcastIdentity(episodeIdentity.WorkKey, "series", number,
+                string.Empty, seasonNumber);
+            return true;
+        }
+
+        // Preserve strictness for an unnumbered Work: a title alone cannot prove a rebroadcast.
+        // This channel-and-duration-bound identity is deliberately NOT portable across services.
+        // A missing duration, contradictory season or dynamic programme form must remain deferred.
+        var bucket = RecoveryDurationBucket(broadcastDurationSeconds);
+        if (bucket == 0 || !service.IsValid
+            || !TryRecoverySeasonNumber(title, out var season) || season != 0)
             return false;
-        var hash = episodeKey.LastIndexOf('#');
-        if (hash < 0 || !int.TryParse(episodeKey.AsSpan(hash + 1), NumberStyles.None,
-                CultureInfo.InvariantCulture, out var number)
-            || number != episodeIdentity.EpisodeNumber || episodeIdentity.WorkKey.Length < 4)
-            return false;
-        if (!TryRecoverySeasonNumber(title, out var seasonNumber))
-            return false;
-        identity = new AIrhythmRecoveryBroadcastIdentity(episodeIdentity.WorkKey, "series", number,
-            string.Empty, seasonNumber);
+        var complete = StripNonIdentityBroadcastAnnotations(title.Normalize(NormalizationForm.FormKC)).Trim();
+        if (!HasStandaloneRecoveryEvidence(complete, rawGenre)) return false;
+        // Unlike learned Work keys, punctuation and word boundaries remain part of the
+        // identity: nearby standalone titles must never collapse under fuzzy compaction.
+        if (CompactIdentity(complete).Length < 6) return false;
+        var fullKey = Regex.Replace(complete, @"\s+", " ").ToLowerInvariant();
+        identity = new AIrhythmRecoveryBroadcastIdentity(string.Empty, "standalone", 0, fullKey, 0,
+            $"{service.NetworkId}:{service.TransportStreamId}:{service.ServiceId}", bucket);
         return true;
     }
 
@@ -2580,12 +2620,13 @@ internal static partial class AIrhythmRecommendationEngine
             CachedScoreSnapshot = null;
             CachedScoreExternalEvidenceGeneration = -1;
             CachedScoreIdentityFingerprint = string.Empty;
+            CachedScoreInterestFingerprint = string.Empty;
             CachedScoreRecommendations = null;
             CachedCalibrationCandidates = new();
         }
     }
 
-    internal static bool TryStagePreChoiceCalibrationCandidate(int networkId, int transportStreamId, int serviceId, int eventNumber)
+    internal static bool TryStagePreChoiceCalibrationCandidate(int networkId, int transportStreamId, int serviceId, int eventNumber, DateTimeOffset start)
     {
         lock (ScoreResultCacheGate)
         {
@@ -2607,7 +2648,7 @@ internal static partial class AIrhythmRecommendationEngine
                     || identity.NetworkId != networkId
                     || identity.TransportStreamId != transportStreamId
                     || identity.ServiceId != serviceId
-                    || identity.EventNumber != eventNumber)
+                    || identity.EventNumber != eventNumber || identity.Start != start)
                     continue;
 
                 var key = CalibrationEventKey(networkId, transportStreamId, serviceId, eventNumber, identity.Start);

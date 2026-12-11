@@ -107,11 +107,14 @@ internal static partial class AIrhythmDataState
             if (payload?.Storage is null || !ValidateBackupPayload(payload))
                 return new(false, "バックアップの内容を確認できませんでした");
 
-            if (!ReplacePersistentStorage(context, payload, out var restoreError))
-                return new(false, string.IsNullOrWhiteSpace(restoreError) ? "復元できませんでした" : restoreError);
+            lock (ReservationCommandGate)
+            {
+                if (!ReplacePersistentStorage(context, payload, out var restoreError))
+                    return new(false, string.IsNullOrWhiteSpace(restoreError) ? "復元できませんでした" : restoreError);
 
-            ResetPersistentCachesAfterStorageChange();
-            Invalidate("PersistentDataRestored");
+                ResetPersistentCachesAfterStorageChange();
+                Invalidate("PersistentDataRestored");
+            }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             WriteDeveloperLog($"persistent data restore result=OK file={Path.GetFileName(picked.SelectedPath)} namespaces={payload.Storage.Count} items={payload.Storage.Sum(x => x.Value.Count)} format={envelope.FormatVersion} sourceVersion={envelope.ProductVersion}");
 #endif
@@ -136,6 +139,11 @@ internal static partial class AIrhythmDataState
 
     public static AIrhythmSaveResult ResetAccumulatedData()
     {
+        lock (ReservationCommandGate) return ResetAccumulatedDataCore();
+    }
+
+    private static AIrhythmSaveResult ResetAccumulatedDataCore()
+    {
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
         if (context is null)
@@ -151,11 +159,8 @@ internal static partial class AIrhythmDataState
                 new Dictionary<string, double>(), new Dictionary<string, double>(), new Dictionary<string, double>(),
                 new Dictionary<string, double>(), new Dictionary<string, double>(), new Dictionary<string, double>(),
                 Array.Empty<string>(), ContributorLogicVersion, BasePreferenceLogicVersion), JsonOptions);
-            var emptyCalibration = JsonSerializer.Serialize(new AIrhythmEvidenceCalibrationState(
-                EvidenceCalibrationSchemaVersion, 0, resetAt, Array.Empty<string>(),
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), JsonOptions);
-            var zeroUsage = JsonSerializer.Serialize(new AIrhythmUsageCounterState(0, 0, Version: 3, RecordingAccountingStart: resetAt,
-                CountedRecordingKeys: Array.Empty<string>(), CountedReservationKeys: Array.Empty<string>()), JsonOptions);
+            var zeroUsage = JsonSerializer.Serialize(new AIrhythmUsageCounterState(0, Version: 4, RecordingAccountingStart: resetAt,
+                CountedRecordingKeys: Array.Empty<string>()), JsonOptions);
             var marker = JsonSerializer.Serialize(new AIrhythmDataResetMarker(resetAt), JsonOptions);
 
             foreach (var storageNamespace in new[] { RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
@@ -183,7 +188,6 @@ internal static partial class AIrhythmDataState
                 context.Storage.Set("rhythmSearch", "recent", empty, expectedRevision: null),
                 context.Storage.Set("rhythmSearch", "interestSignals", empty, expectedRevision: null),
                 context.Storage.Set(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey, emptyUserModel, expectedRevision: null),
-                context.Storage.Set(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey, emptyCalibration, expectedRevision: null),
                 context.Storage.Set("usage", "totals", zeroUsage, expectedRevision: null),
                 context.Storage.Set(DataLifecycleStorageNamespace, DataResetCutoffStorageKey, marker, expectedRevision: null)
             };
@@ -225,13 +229,16 @@ internal static partial class AIrhythmDataState
 
     private static AIrhythmBackupPayload CapturePersistentStorage(ITvAirPluginRuntimeContext context)
     {
+        if (!FlushRecoveryOriginConfirmations(context))
+            throw new InvalidOperationException("Recovery reservation origin confirmation is pending");
         var storage = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         CaptureFixedStorage(context, storage, "settings", new[] { "main" });
         CaptureFixedStorage(context, storage, "usage", new[] { "totals" });
-        CaptureFixedStorage(context, storage, "rhythmSearch", new[] { "recent", "interestSignals", LearnedUserModelStorageKey, EvidenceCalibrationStorageKey });
+        CaptureFixedStorage(context, storage, "rhythmSearch", new[] { "recent", "interestSignals", LearnedUserModelStorageKey });
         CaptureFixedStorage(context, storage, DataLifecycleStorageNamespace, new[] { DataResetCutoffStorageKey });
         CaptureFixedStorage(context, storage, ExternalLookupRuntimeStorageNamespace,
             new[] { ExternalManualRefreshDateStorageKey, ExternalProviderOutcomeStorageKey, AIrhythmExternalLookupAdapter.OversizedEpisodeStorageKey });
+        CaptureAllStorageKeys(context, storage, RecoveryOriginStorageNamespace);
         CaptureAllStorageKeys(context, storage, RecordingFactStorageNamespace);
         CaptureAllStorageKeys(context, storage, RecoveryAttemptStorageNamespace);
         CaptureFixedStorage(context, storage, RecoveryLookupStorageNamespace, new[] { RecoveryLookupStorageKey });
@@ -262,7 +269,7 @@ internal static partial class AIrhythmDataState
 
     private static bool ValidateBackupPayload(AIrhythmBackupPayload payload)
     {
-        var allowedNamespaces = new HashSet<string>(new[] { "settings", "usage", "rhythmSearch", RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace }, StringComparer.Ordinal);
+        var allowedNamespaces = new HashSet<string>(new[] { "settings", "usage", "rhythmSearch", RecoveryOriginStorageNamespace, RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace }, StringComparer.Ordinal);
         foreach (var pair in payload.Storage)
         {
             if (!allowedNamespaces.Contains(pair.Key) || pair.Value is null)
@@ -271,7 +278,15 @@ internal static partial class AIrhythmDataState
             {
                 if (string.IsNullOrWhiteSpace(item.Key) || item.Value is null || item.Value.Length > 16 * 1024 * 1024)
                     return false;
-                try { using var _ = JsonDocument.Parse(item.Value); } catch { return false; }
+                try
+                {
+                    using var _ = JsonDocument.Parse(item.Value);
+                }
+                catch { return false; }
+                if (pair.Key == RecoveryOriginStorageNamespace)
+                {
+                    try { ParseRecoveryOrigin(item.Value); } catch { return false; }
+                }
             }
         }
         return true;
@@ -281,20 +296,35 @@ internal static partial class AIrhythmDataState
     {
         error = string.Empty;
         var before = CapturePersistentStorage(context);
+        // Restoring learning data must not erase proven provenance for still-existing Host reservations.
+        if (before.Storage.TryGetValue(RecoveryOriginStorageNamespace, out var existingOrigins))
+        {
+            if (!desired.Storage.TryGetValue(RecoveryOriginStorageNamespace, out var restoredOrigins))
+                desired.Storage[RecoveryOriginStorageNamespace] = restoredOrigins = new(StringComparer.Ordinal);
+            foreach (var pair in existingOrigins)
+            {
+                if (!restoredOrigins.TryGetValue(pair.Key, out var restored)
+                    || ParseRecoveryOrigin(restored).ReservationId.Length == 0
+                    || ParseRecoveryOrigin(pair.Value).ReservationId.Length > 0)
+                    restoredOrigins[pair.Key] = pair.Value;
+            }
+        }
+        if (desired.Storage.TryGetValue("rhythmSearch", out var desiredLearning))
+            desiredLearning.Remove(RetiredCalibrationStorageKey);
         try
         {
-            foreach (var storageNamespace in new[] { "settings", "usage", "rhythmSearch", RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
+            foreach (var storageNamespace in new[] { "settings", "usage", "rhythmSearch", RecoveryOriginStorageNamespace, RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
             {
                 var desiredKeys = desired.Storage.TryGetValue(storageNamespace, out var desiredBucket)
                     ? new HashSet<string>(desiredBucket.Keys, StringComparer.Ordinal)
                     : new HashSet<string>(StringComparer.Ordinal);
-                IEnumerable<string> currentKeys = storageNamespace == RecordingFactStorageNamespace || storageNamespace == RecoveryAttemptStorageNamespace || storageNamespace == NormalizationLearnerStorageNamespace
+                IEnumerable<string> currentKeys = storageNamespace == RecoveryOriginStorageNamespace || storageNamespace == RecordingFactStorageNamespace || storageNamespace == RecoveryAttemptStorageNamespace || storageNamespace == NormalizationLearnerStorageNamespace
                     ? context.Storage.ListKeys(storageNamespace)
                     : storageNamespace switch
                     {
                         "settings" => new[] { "main" }.Where(key => context.Storage.Exists(storageNamespace, key)),
                         "usage" => new[] { "totals" }.Where(key => context.Storage.Exists(storageNamespace, key)),
-                        "rhythmSearch" => new[] { "recent", "interestSignals", LearnedUserModelStorageKey, EvidenceCalibrationStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
+                        "rhythmSearch" => new[] { "recent", "interestSignals", LearnedUserModelStorageKey, RetiredCalibrationStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                         RecoveryLookupStorageNamespace => new[] { RecoveryLookupStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                         NormalizationPromotionStorageNamespace => new[] { NormalizationPromotionStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                         ExternalLookupRuntimeStorageNamespace => new[] { ExternalManualRefreshDateStorageKey, ExternalProviderOutcomeStorageKey, AIrhythmExternalLookupAdapter.OversizedEpisodeStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
@@ -353,15 +383,15 @@ internal static partial class AIrhythmDataState
 
     private static void RestoreStorageSnapshot(ITvAirPluginRuntimeContext context, AIrhythmBackupPayload snapshot)
     {
-        foreach (var storageNamespace in new[] { "settings", "usage", "rhythmSearch", RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
+        foreach (var storageNamespace in new[] { "settings", "usage", "rhythmSearch", RecoveryOriginStorageNamespace, RecordingFactStorageNamespace, RecoveryAttemptStorageNamespace, RecoveryLookupStorageNamespace, DataLifecycleStorageNamespace, ExternalLookupRuntimeStorageNamespace, NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
         {
-            IEnumerable<string> currentKeys = storageNamespace == RecordingFactStorageNamespace || storageNamespace == RecoveryAttemptStorageNamespace || storageNamespace == NormalizationLearnerStorageNamespace
+            IEnumerable<string> currentKeys = storageNamespace == RecoveryOriginStorageNamespace || storageNamespace == RecordingFactStorageNamespace || storageNamespace == RecoveryAttemptStorageNamespace || storageNamespace == NormalizationLearnerStorageNamespace
                 ? context.Storage.ListKeys(storageNamespace)
                 : storageNamespace switch
                 {
                     "settings" => new[] { "main" }.Where(key => context.Storage.Exists(storageNamespace, key)),
                     "usage" => new[] { "totals" }.Where(key => context.Storage.Exists(storageNamespace, key)),
-                    "rhythmSearch" => new[] { "recent", "interestSignals", LearnedUserModelStorageKey, EvidenceCalibrationStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
+                    "rhythmSearch" => new[] { "recent", "interestSignals", LearnedUserModelStorageKey, RetiredCalibrationStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                     RecoveryLookupStorageNamespace => new[] { RecoveryLookupStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                         NormalizationPromotionStorageNamespace => new[] { NormalizationPromotionStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
                     ExternalLookupRuntimeStorageNamespace => new[] { ExternalManualRefreshDateStorageKey, ExternalProviderOutcomeStorageKey, AIrhythmExternalLookupAdapter.OversizedEpisodeStorageKey }.Where(key => context.Storage.Exists(storageNamespace, key)),
@@ -381,12 +411,16 @@ internal static partial class AIrhythmDataState
     private static void ResetPersistentCachesAfterStorageChange()
     {
         ClearLearnedUserModelReadCache();
+        ITvAirPluginRuntimeContext? context;
+        lock (Gate) context = _runtimeContext;
+        if (context is not null) LoadRecoveryOrigins(context);
         AIrhythmExternalLookupAdapter.ResetOversizedEpisodeCache();
         AIrhythmRecommendationEngine.ClearContributorMetadataCache();
         AIrhythmRecommendationEngine.ClearNormalizationStructuralCandidates();
         lock (Gate)
         {
             _cachedSnapshot = null;
+            _verifiedHostSnapshot = null;
             _lastSuccessfulSnapshot = null;
             _usageTotals = default;
             _usageTotalsInitialized = false;
@@ -394,7 +428,6 @@ internal static partial class AIrhythmDataState
             _lastManualExternalRefreshDate = null;
             _lastManualExternalRefreshDateLoaded = false;
             UsageCountedRecordingKeys.Clear();
-            UsageCountedReservationKeys.Clear();
             _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
             _verifiedReservationHistoryLoaded = false;
             _usageRecordingAccountingStart = default;
@@ -432,16 +465,13 @@ internal static partial class AIrhythmDataState
             var recentBefore = context.Storage.Get("rhythmSearch", "recent");
             var interestsBefore = context.Storage.Get("rhythmSearch", "interestSignals");
             var userModelBefore = context.Storage.Get(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey);
-            var calibrationBefore = context.Storage.Get(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey);
             var recentJson = recentBefore.Succeeded ? recentBefore.Value?.Value?.ToString() : null;
             var interestsJson = interestsBefore.Succeeded ? interestsBefore.Value?.Value?.ToString() : null;
             var userModelJson = userModelBefore.Succeeded ? userModelBefore.Value?.Value?.ToString() : null;
-            var calibrationJson = calibrationBefore.Succeeded ? calibrationBefore.Value?.Value?.ToString() : null;
             var hasNormalizationLearning = context.Storage.ListKeys(NormalizationLearnerStorageNamespace).Any()
                 || context.Storage.Exists(NormalizationPromotionStorageNamespace, NormalizationPromotionStorageKey);
             var hasProviderOutcomeLearning = context.Storage.Exists(ExternalLookupRuntimeStorageNamespace, ExternalProviderOutcomeStorageKey);
-            var hasCalibrationLearning = !string.IsNullOrWhiteSpace(calibrationJson) && !calibrationJson.Contains("\"sampleCount\":0", StringComparison.OrdinalIgnoreCase);
-            var hasLearningInformation = HasStoredArrayItems(recentJson) || HasStoredArrayItems(interestsJson) || HasLearnedUserModel(userModelJson) || hasCalibrationLearning || hasNormalizationLearning || hasProviderOutcomeLearning;
+            var hasLearningInformation = HasStoredArrayItems(recentJson) || HasStoredArrayItems(interestsJson) || HasLearnedUserModel(userModelJson) || hasNormalizationLearning || hasProviderOutcomeLearning;
             if (!hasLearningInformation)
                 return new(true, string.Empty, Changed: false);
 
@@ -454,9 +484,9 @@ internal static partial class AIrhythmDataState
             var recent = context.Storage.Set("rhythmSearch", "recent", empty, expectedRevision: null);
             var interests = context.Storage.Set("rhythmSearch", "interestSignals", empty, expectedRevision: null);
             var userModel = context.Storage.Set(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey, emptyUserModel, expectedRevision: null);
-            var calibration = context.Storage.Set(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey, JsonSerializer.Serialize(new AIrhythmEvidenceCalibrationState(EvidenceCalibrationSchemaVersion, 0, DateTimeOffset.Now, Array.Empty<string>(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), JsonOptions), expectedRevision: null);
-            if (!recent.Succeeded || !interests.Succeeded || !userModel.Succeeded || !calibration.Succeeded)
-                return new(false, recent.Error?.Message ?? interests.Error?.Message ?? userModel.Error?.Message ?? calibration.Error?.Message ?? "学習情報をリセットできませんでした");
+            if (!recent.Succeeded || !interests.Succeeded || !userModel.Succeeded)
+                return new(false, recent.Error?.Message ?? interests.Error?.Message ?? userModel.Error?.Message ?? "学習情報をリセットできませんでした");
+            RemoveRetiredCalibration(context);
             foreach (var storageNamespace in new[] { NormalizationLearnerStorageNamespace, NormalizationPromotionStorageNamespace })
                 foreach (var key in context.Storage.ListKeys(storageNamespace).ToArray())
                     if (!context.Storage.Delete(storageNamespace, key, expectedRevision: null).Succeeded)
@@ -551,10 +581,24 @@ internal static partial class AIrhythmDataState
             TvAirReservationDto? resolvedAddedReservation = null;
             if (string.Equals(eventType, "ReservationAdded", StringComparison.OrdinalIgnoreCase))
                 resolvedAddedReservation = ResolveAddedReservation(context, envelope);
+            // A matching in-flight recovery command may publish before the owner/ID projection is complete.
+            // Defer event accounting; the next factual snapshot reconciles the committed reservation.
+            if (resolvedAddedReservation is null || (!IsRecoveryReservation(resolvedAddedReservation)
+                && !IsPendingRecoveryReservationEvent(resolvedAddedReservation)))
+            {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            ObserveEvidenceCalibrationFromRuntimeEvent(context, eventType, envelope, resolvedAddedReservation);
+                ObserveEvidenceCalibrationFromRuntimeEvent(context, eventType, envelope, resolvedAddedReservation);
 #endif
-            UpdateUsageTotalsFromRuntimeEvent(context, eventType, envelope, resolvedAddedReservation);
+                UpdateUsageTotalsFromRuntimeEvent(context, eventType, envelope);
+            }
+        }
+        if (string.Equals(eventType, "ReservationRemoved", StringComparison.OrdinalIgnoreCase))
+        {
+            lock (Gate)
+            {
+                _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
+                _verifiedReservationHistoryLoaded = false;
+            }
         }
         if (string.Equals(eventType, "PluginPermissionChanged", StringComparison.OrdinalIgnoreCase))
             RefreshExternalLookupCapability();

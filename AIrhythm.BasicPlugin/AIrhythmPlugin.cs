@@ -115,7 +115,7 @@ internal sealed class AIrhythmRenderer
                 SuccessLabel = "復元済み",
                 NoChangeLabel = "キャンセル",
                 FailureLabel = "バックアップから復元",
-                ConfirmationMessage = "現在のAI-rhythmデータをバックアップの内容で置き換えます。復元しますか？",
+                ConfirmationMessage = "現在のAI-rhythmデータをバックアップの内容で置き換えます。確認済みの取り直し予約の情報は残ります。復元しますか？",
                 DisableWhileRunning = true,
                 RestoreOnFailure = true
             },
@@ -128,7 +128,7 @@ internal sealed class AIrhythmRenderer
                 SuccessLabel = "リセット済み",
                 NoChangeLabel = "対象なし",
                 FailureLabel = "完全リセット",
-                ConfirmationMessage = "録画実績・検索履歴・興味情報・累積件数をすべて消し、今この時点から新しく蓄積を始めます。設定は残ります。完全リセットしますか？",
+                ConfirmationMessage = "録画実績・検索履歴・興味情報・累積件数をすべて消し、今この時点から新しく蓄積を始めます。設定と取り直し予約の由来は残ります。完全リセットしますか？",
                 DisableWhileRunning = true,
                 RestoreOnFailure = true
             },
@@ -208,21 +208,6 @@ internal sealed class AIrhythmRenderer
                 successButtonLabel: "予約する",
                 failureButtonLabel: "予約取消",
                 refreshRequested: cancelResult.Success));
-        }
-
-        if (string.Equals(operation, "setReservationEnabled", StringComparison.OrdinalIgnoreCase))
-        {
-            var enabledResult = AIrhythmDataState.SetReservationEnabled(request.Payload);
-            request.Payload.TryGetValue("enabled", out var enabledText);
-            var enabled = bool.TryParse(enabledText, out var parsedEnabled) && parsedEnabled;
-            return Task.FromResult(BuildFeedbackResult(
-                enabledResult,
-                successMessage: enabled ? "予約を有効にしました" : "予約を無効にしました",
-                noChangeMessage: enabled ? "すでに有効です" : "すでに無効です",
-                failureMessage: enabled ? "予約を有効にできませんでした" : "予約を無効にできませんでした",
-                successButtonLabel: enabled ? "無効" : "有効",
-                failureButtonLabel: enabled ? "有効" : "無効",
-                refreshRequested: enabledResult.Success));
         }
 
         if (string.Equals(operation, "addInterest", StringComparison.OrdinalIgnoreCase))

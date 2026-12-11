@@ -14,15 +14,10 @@ internal static partial class AIrhythmDataState
             if (string.IsNullOrWhiteSpace(json))
                 return !context.Storage.Exists("usage", "totals");
             stored = JsonSerializer.Deserialize<AIrhythmUsageCounterState>(json, JsonOptions);
-            return stored is not null
-                && (stored.Version == 1 || stored.Version == 2 && stored.RecordingAccountingStart is not null
+            return stored is not null && (stored.Version == 1
+                || (stored.Version is 2 or 3 or 4) && stored.RecordingAccountingStart is not null
                     && stored.CountedRecordingKeys is not null
-                    && stored.CountedRecordingKeys.All(x => x.Length == 64 && x.All(Uri.IsHexDigit))
-                    || stored.Version == 3 && stored.RecordingAccountingStart is not null
-                    && stored.CountedRecordingKeys is not null
-                    && stored.CountedRecordingKeys.All(x => x.Length == 64 && x.All(Uri.IsHexDigit))
-                    && stored.CountedReservationKeys is not null
-                    && stored.CountedReservationKeys.All(x => x.Length == 64 && x.All(Uri.IsHexDigit)));
+                    && stored.CountedRecordingKeys.All(x => x.Length == 64 && x.All(Uri.IsHexDigit)));
         }
         catch { return false; }
     }
@@ -37,7 +32,6 @@ internal static partial class AIrhythmDataState
             AIrhythmUsageTotals totals;
             DateTimeOffset accountingStart;
             string[] receiptKeys;
-            string[] reservationReceiptKeys;
             long receiptRevision;
             lock (Gate)
             {
@@ -47,20 +41,19 @@ internal static partial class AIrhythmDataState
                 accountingStart = _usageRecordingAccountingStart;
                 receiptRevision = _usageRecordingLedgerRevision;
                 receiptKeys = UsageCountedRecordingKeys.OrderBy(x => x, StringComparer.Ordinal).ToArray();
-                reservationReceiptKeys = UsageCountedReservationKeys.OrderBy(x => x, StringComparer.Ordinal).ToArray();
             }
             try
             {
                 var json = JsonSerializer.Serialize(new AIrhythmUsageCounterState(
-                    totals.RecordingTotal, totals.ReservationTotal, Version: 3, RecordingAccountingStart: accountingStart,
-                    CountedRecordingKeys: receiptKeys, CountedReservationKeys: reservationReceiptKeys), JsonOptions);
+                    totals.RecordingTotal, Version: 4, RecordingAccountingStart: accountingStart,
+                    CountedRecordingKeys: receiptKeys), JsonOptions);
                 var written = context.Storage.Set("usage", "totals", json, expectedRevision: null);
                 if (!written.Succeeded)
                     throw new InvalidOperationException("Usage totals write failed");
                 var readback = context.Storage.Get("usage", "totals");
                 if (!readback.Succeeded || !string.Equals(readback.Value?.Value?.ToString(), json, StringComparison.Ordinal))
                     throw new InvalidOperationException("Usage totals verification failed");
-                lock (Gate) _usageTotalsDirty = !_usageTotals.Equals(totals)
+                lock (Gate) _usageTotalsDirty = _usageTotals.RecordingTotal != totals.RecordingTotal
                     || _usageRecordingLedgerRevision != receiptRevision;
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -127,29 +120,105 @@ internal static partial class AIrhythmDataState
             item.NetworkId, item.TransportStreamId, item.ServiceId, item.EventId,
             item.ScheduledStartTime, item.Start, item.ServiceName);
 
-    // Reservation- and recording-origin evidence for one broadcast share this stable station scope.
+    // A broadcast occurrence is independent of booking operations, event renumbering and recording attempts.
+    // Prefer the scheduled start over the actual/adjusted start; a later broadcast has its own identity.
+    private static string ReservationAiringIdentity(int networkId, int transportStreamId, int serviceId,
+        DateTimeOffset scheduledStart, string? serviceName)
+    {
+        if (!new AIrhythmServiceIdentity(networkId, transportStreamId, serviceId).IsValid
+            || scheduledStart == default || string.IsNullOrWhiteSpace(serviceName))
+            return string.Empty;
+        return $"reservation:airing:v1:{networkId}:{transportStreamId}:{serviceId}:{scheduledStart.UtcDateTime.Ticks}:station:{RecordingStationFingerprint(serviceName)}";
+    }
+
+    // The booking identity uses its original creation, not its mutable EPG schedule.
+    // A slot-scoped key is retained only for older facts without verified creation provenance.
+    private static string BookingLearningIdentity(string? reservationId, int networkId, int transportStreamId,
+        int serviceId, string? serviceName, DateTimeOffset scheduledStart, DateTimeOffset? createdAt = null)
+    {
+        if (string.IsNullOrWhiteSpace(reservationId) || string.IsNullOrWhiteSpace(serviceName)
+            || !new AIrhythmServiceIdentity(networkId, transportStreamId, serviceId).IsValid) return string.Empty;
+        var encodedId = Convert.ToHexString(Encoding.UTF8.GetBytes(reservationId.Trim().ToUpperInvariant()));
+        if (createdAt is { } created && created != default)
+            return $"reservation:booking:v2:{encodedId}:{created.UtcDateTime.Ticks}:{networkId}:{transportStreamId}:{serviceId}:{RecordingStationFingerprint(serviceName)}";
+        var airing = ReservationAiringIdentity(networkId, transportStreamId, serviceId, scheduledStart, serviceName);
+        return airing.Length == 0 ? string.Empty : $"reservation:booking:v1:{encodedId}:{airing}";
+    }
+
+    internal static string ReservationLearningIdentity(TvAirReservationDto item)
+        => BookingLearningIdentity(item.ReservationId, item.NetworkId, item.TransportStreamId, item.ServiceId,
+            item.ServiceName, item.ScheduledStart ?? item.Start, item.CreatedAt);
+
+    private static string ReservationSlotBookingIdentity(TvAirReservationDto item)
+        => BookingLearningIdentity(item.ReservationId, item.NetworkId, item.TransportStreamId, item.ServiceId,
+            item.ServiceName, item.ScheduledStart ?? item.Start);
+
+    private static string ReservationEvidenceCausalIdentityCore(TvAirReservationDto item)
+        => ReservationAiringIdentity(item.NetworkId, item.TransportStreamId, item.ServiceId,
+            item.ScheduledStart ?? item.Start, item.ServiceName);
+
+    private static string RecordingSlotBookingIdentity(TvAirRecordingHistoryDto item, DateTimeOffset? createdAt = null)
+        => BookingLearningIdentity(item.ReservationId, item.NetworkId, item.TransportStreamId, item.ServiceId,
+            item.ServiceName, item.ScheduledStartTime == default ? item.Start : item.ScheduledStartTime, createdAt);
+
+    private static string RecordingBackedBookingIdentity(TvAirRecordingHistoryDto item)
+    {
+        DateTimeOffset? createdAt = null;
+        lock (Gate)
+            if (RecordingFacts.TryGetValue(UsageRecordingIdentity(item), out var fact))
+                createdAt = fact.ReservationCreatedAt;
+        return RecordingSlotBookingIdentity(item, createdAt);
+    }
+
+    internal static string LegacyReservationLearningIdentity(TvAirReservationDto item)
+        => string.IsNullOrWhiteSpace(item.ReservationId) ? string.Empty : $"reservation:{item.ReservationId}";
+
     internal static string RecordingEvidenceCausalIdentity(TvAirRecordingHistoryDto item)
-        => string.IsNullOrWhiteSpace(item.ReservationId)
-            ? UsageRecordingIdentity(item)
-            : RecordingIdentity(null, item.ReservationId, item.NetworkId,
-                item.TransportStreamId, item.ServiceId, item.EventId,
-                item.ScheduledStartTime, item.Start, item.ServiceName);
+    {
+        var occurrence = string.IsNullOrWhiteSpace(item.ReservationId) ? string.Empty
+            : ReservationAiringIdentity(item.NetworkId, item.TransportStreamId, item.ServiceId,
+                item.ScheduledStartTime == default ? item.Start : item.ScheduledStartTime, item.ServiceName);
+        return occurrence.Length > 0 ? occurrence : UsageRecordingIdentity(item);
+    }
 
     internal static string ReservationEvidenceCausalIdentity(TvAirReservationDto item)
-        => RecordingIdentity(null, item.ReservationId, item.NetworkId,
+    {
+        var occurrence = ReservationEvidenceCausalIdentityCore(item);
+        return occurrence.Length > 0 ? occurrence : RecordingIdentity(null, item.ReservationId, item.NetworkId,
             item.TransportStreamId, item.ServiceId, item.EventNumber,
             item.ScheduledStart ?? item.Start, item.Start, item.ServiceName);
+    }
 
     internal static bool RecordingBelongsToReservationOccurrence(
         TvAirRecordingHistoryDto recording, TvAirReservationDto reservation)
-        => !string.IsNullOrWhiteSpace(recording.ReservationId)
-            && string.Equals(recording.ReservationId, reservation.ReservationId, StringComparison.OrdinalIgnoreCase)
-            && recording.NetworkId == reservation.NetworkId
-            && recording.TransportStreamId == reservation.TransportStreamId
-            && recording.ServiceId == reservation.ServiceId
-            && RecordingStationFingerprint(recording.ServiceName) == RecordingStationFingerprint(reservation.ServiceName)
-            && (recording.ScheduledStartTime == default ? recording.Start : recording.ScheduledStartTime)
-                == (reservation.ScheduledStart ?? reservation.Start);
+    {
+        if (string.IsNullOrWhiteSpace(recording.ReservationId)
+            || !string.Equals(recording.ReservationId, reservation.ReservationId, StringComparison.OrdinalIgnoreCase)
+            || recording.NetworkId != reservation.NetworkId || recording.TransportStreamId != reservation.TransportStreamId
+            || recording.ServiceId != reservation.ServiceId
+            || RecordingStationFingerprint(recording.ServiceName) != RecordingStationFingerprint(reservation.ServiceName)
+            || (reservation.CreatedAt != default && reservation.CreatedAt > (recording.ActualStart ?? recording.Start)))
+            return false;
+        var recordedStart = recording.ScheduledStartTime == default ? recording.Start : recording.ScheduledStartTime;
+        if (recordedStart == (reservation.ScheduledStart ?? reservation.Start)) return true;
+        // A shifted schedule can still be the same recording. Require exact Host recording
+        // timestamps or the same event with overlapping broadcast intervals. ID alone is never proof.
+        if (!recording.ResultFinalized || reservation.CreatedAt == default) return false;
+        if (recording.ActualStart is { } started && reservation.RecordingStartedAt == started) return true;
+        if (recording.ActualEnd is { } ended && reservation.RecordingFinishedAt == ended) return true;
+        return recording.EventId > 0 && recording.EventId == reservation.EventNumber
+            && recordedStart < reservation.End && reservation.Start < recording.End;
+    }
+
+    private static TvAirReservationDto? FindVerifiedRecordingOrigin(TvAirRecordingHistoryDto recording,
+        IEnumerable<TvAirReservationDto> candidates, DateTimeOffset? knownCreation = null)
+    {
+        var matching = candidates.Where(IsExistingReservation)
+            .Where(x => knownCreation is null || x.CreatedAt == knownCreation)
+            .Where(x => RecordingBelongsToReservationOccurrence(recording, x))
+            .GroupBy(ReservationLearningIdentity, StringComparer.Ordinal).Take(2).ToArray();
+        return matching.Length == 1 && matching[0].Key.Length > 0 ? matching[0].First() : null;
+    }
 
     private static string CanonicalRecordingFactIdentity(AIrhythmRecordingFact fact)
         => RecordingIdentity(fact.RecordingId, fact.ReservationId,
@@ -235,10 +304,11 @@ internal static partial class AIrhythmDataState
             item.DropCount, item.ErrorCount, item.ScrambleCount,
             item.QualityDataAvailable, item.QualityCompleteness ?? string.Empty,
             item.QualitySource ?? string.Empty,
-            matchingReservation is not null,
+            matchingReservation is not null || AIrhythmDataState.IsRecoveryReservation(item),
             matchingReservation?.Intent ?? TvAirReservationIntent.Unspecified,
-            matchingReservation?.Source ?? string.Empty,
-            item.Succeeded);
+            AIrhythmPreferenceOriginPolicy.RecordingSource(item, matchingReservation),
+            item.Succeeded, item.TargetServiceScrambleCount,
+            matchingReservation is { CreatedAt: var created } && created != default ? created : null);
 
     private static TvAirRecordingHistoryDto FromRecordingFact(AIrhythmRecordingFact fact)
         => new()
@@ -264,10 +334,11 @@ internal static partial class AIrhythmDataState
             ResultFinalized = fact.ResultFinalized && (fact.Succeeded.HasValue
                 || AIrhythmRecoveryEvidencePolicy.HasConcreteLegacyRecoveryEvidence(fact.Result,
                     fact.EndReason, fact.FileCreated, fact.QualityDataAvailable,
-                    fact.DropCount, fact.ErrorCount, fact.ScrambleCount)),
+                    fact.DropCount, fact.ErrorCount, fact.TargetServiceScrambleCount)),
             DropCount = fact.DropCount,
             ErrorCount = fact.ErrorCount,
             ScrambleCount = fact.ScrambleCount,
+            TargetServiceScrambleCount = fact.TargetServiceScrambleCount,
             QualityDataAvailable = fact.QualityDataAvailable,
             QualityCompleteness = fact.QualityCompleteness,
             QualitySource = fact.QualitySource,
@@ -279,7 +350,9 @@ internal static partial class AIrhythmDataState
     // with a matching scoped key is not sufficient to rewrite programme metadata when title or event
     // evidence conflicts; leave the persisted fact unchanged.
     private static bool HasRecordingFactMetadataConflict(AIrhythmRecordingFact saved, AIrhythmRecordingFact incoming)
-        => (!string.IsNullOrWhiteSpace(saved.ServiceName)
+        => (saved.ReservationCreatedAt is { } savedCreated && incoming.ReservationCreatedAt is { } incomingCreated
+            && savedCreated != incomingCreated)
+            || (!string.IsNullOrWhiteSpace(saved.ServiceName)
             && !string.IsNullOrWhiteSpace(incoming.ServiceName)
             && RecordingStationFingerprint(saved.ServiceName) != RecordingStationFingerprint(incoming.ServiceName))
             || (!string.IsNullOrWhiteSpace(saved.ProgramTitle)
@@ -333,6 +406,10 @@ internal static partial class AIrhythmDataState
             DropCount = adoptQuality ? incoming.DropCount : saved.DropCount,
             ErrorCount = adoptQuality ? incoming.ErrorCount : saved.ErrorCount,
             ScrambleCount = adoptQuality ? incoming.ScrambleCount : saved.ScrambleCount,
+            // Independent nullable output-ES measurement must not erase existing quality
+            // counters if the Host has not marked the overall quality packet complete.
+            TargetServiceScrambleCount = incoming.TargetServiceScrambleCount
+                ?? saved.TargetServiceScrambleCount,
             QualityDataAvailable = saved.QualityDataAvailable || incoming.QualityDataAvailable,
             QualityCompleteness = adoptQuality ? incoming.QualityCompleteness : saved.QualityCompleteness,
             QualitySource = adoptQuality ? incoming.QualitySource : saved.QualitySource,
@@ -341,7 +418,9 @@ internal static partial class AIrhythmDataState
             // updates provenance, including an exclusion; unverified Host replays retain saved provenance.
             ReservationOriginKnown = saved.ReservationOriginKnown || incoming.ReservationOriginKnown,
             ReservationIntent = incoming.ReservationOriginKnown ? incoming.ReservationIntent : saved.ReservationIntent,
-            ReservationSource = incoming.ReservationOriginKnown ? incoming.ReservationSource : saved.ReservationSource
+            ReservationSource = AIrhythmPreferenceOriginPolicy.IsRecoverySource(saved.ReservationSource)
+                ? saved.ReservationSource : incoming.ReservationOriginKnown ? incoming.ReservationSource : saved.ReservationSource,
+            ReservationCreatedAt = saved.ReservationCreatedAt ?? incoming.ReservationCreatedAt
         };
     }
 
@@ -571,7 +650,7 @@ internal static partial class AIrhythmDataState
         foreach (var item in samples)
         {
             var date = (item.ActualStart ?? item.Start).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-            WriteDeveloperLog($"RECORDING_QUALITY_PERSISTENCE_SAMPLE station={item.ServiceName} programme={item.ProgramTitle} started={date} drop={item.DropCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} cc={item.ErrorCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} scramble={item.ScrambleCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} source={item.QualitySource} action=diagnostic_only");
+            WriteDeveloperLog($"RECORDING_QUALITY_PERSISTENCE_SAMPLE station={item.ServiceName} programme={item.ProgramTitle} started={date} drop={item.DropCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} cc={item.ErrorCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} scrambleTs={item.ScrambleCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} scrambleTarget={item.TargetServiceScrambleCount?.ToString(CultureInfo.InvariantCulture) ?? "unknown"} source={item.QualitySource} action=diagnostic_only");
         }
     }
 #endif
@@ -653,6 +732,7 @@ internal static partial class AIrhythmDataState
         return stem.Length >= 4;
     }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     // 録画実績・復旧 — Read-only recovery candidate detection. Construct a snapshot-local hash index of future EPG
     // events; never reserve, resolve, or mutate recovery evidence here. No extra I/O, timers, background
     // tasks, or network requests.
@@ -661,7 +741,6 @@ internal static partial class AIrhythmDataState
         IReadOnlyList<TvAirProgramEventDto> futureEvents,
         IReadOnlySet<string> admittedRecoveryIdentities)
     {
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         AIrhythmRecoveryAttempt[] attempts = Array.Empty<AIrhythmRecoveryAttempt>();
         AIrhythmRecoveryLookupEntry[] lookup;
         bool usedVerifiedLookup;
@@ -813,9 +892,9 @@ internal static partial class AIrhythmDataState
             }
         }
         WriteDeveloperLog($"RECOVERY_EPG_MULTIPART result=OBSERVED indexedRangeProgrammes={ranges.Values.Sum(x => x.Count)} indexedStems={ranges.Count} coverageHints={covered} action=diagnostic_only automaticReservation=False recoveryMutation=False");
-        WriteDeveloperLog($"RECOVERY_EPG_INDEX result=OBSERVED recoveryAttempts={journalCount} lookupSelection={(usedVerifiedLookup ? "verified" : "canonical_fallback")} identified={identified} unresolved={unresolved} futureEvents={futureEvents.Count} indexedEvents={indexedEvents} indexedEpisodeKeys={byEpisode.Count} possibleCandidates={possible} sampleLimit=6 scope=snapshot_only matching=exact_episode_stem_number ambiguity=defer automaticReservation=False recoveryMutation=False preferenceMutation=False");
-#endif
+        WriteDeveloperLog($"RECOVERY_EPISODE_EPG_AUDIT result=OBSERVED recoveryAttempts={journalCount} lookupSelection={(usedVerifiedLookup ? "verified" : "canonical_fallback")} identified={identified} unresolved={unresolved} futureEvents={futureEvents.Count} indexedEvents={indexedEvents} indexedEpisodeKeys={byEpisode.Count} possibleEpisodeKeys={possible} sampleLimit=6 scope=snapshot_only matching=exact_episode_stem_number auditScope=episode_only_not_shelf ambiguity=defer automaticReservation=False recoveryMutation=False preferenceMutation=False");
     }
+#endif
 
     // 処理条件 — Index-only startup: all canonical month bytes are SHA-256-checked before accepting an index; no
     // old month is deserialized into a long-lived object. Any mismatch returns to the complete canonical
@@ -908,13 +987,14 @@ internal static partial class AIrhythmDataState
             Genre = row.Genre,
             DropCount = row.DropCount, ErrorCount = row.ErrorCount,
             ScrambleCount = row.ScrambleCount,
+            TargetServiceScrambleCount = row.TargetServiceScrambleCount,
             QualityDataAvailable = row.QualityDataAvailable,
             QualitySource = row.QualitySource,
             QualityCompleteness = row.QualityCompleteness,
             ResultFinalized = (row.ResultFinalized ?? true) && (row.Succeeded.HasValue
                 || AIrhythmRecoveryEvidencePolicy.HasConcreteLegacyRecoveryEvidence(row.Result,
                     row.EndReason, row.FileCreated, row.QualityDataAvailable,
-                    row.DropCount, row.ErrorCount, row.ScrambleCount)),
+                    row.DropCount, row.ErrorCount, row.TargetServiceScrambleCount)),
             Succeeded = row.Succeeded ?? AIrhythmRecoveryEvidencePolicy.IsSuccessfulRecordingResult(row.Result)
         };
 
@@ -945,6 +1025,8 @@ internal static partial class AIrhythmDataState
             DropCount = upgradeQuality ? current.DropCount : saved.DropCount,
             ErrorCount = upgradeQuality ? current.ErrorCount : saved.ErrorCount,
             ScrambleCount = upgradeQuality ? current.ScrambleCount : saved.ScrambleCount,
+            TargetServiceScrambleCount = current.TargetServiceScrambleCount
+                ?? saved.TargetServiceScrambleCount,
             QualityCompleteness = upgradeQuality ? current.QualityCompleteness : saved.QualityCompleteness,
             QualitySource = upgradeQuality ? current.QualitySource : saved.QualitySource,
             Genre = string.IsNullOrWhiteSpace(saved.Genre) ? current.Genre : saved.Genre,
@@ -957,7 +1039,9 @@ internal static partial class AIrhythmDataState
         IReadOnlyList<TvAirRecordingHistoryDto> hostHistory,
         IReadOnlyList<TvAirRecordingHistoryDto> durableHistory)
     {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var previouslyPersisted = 0;
+#endif
         lock (Gate)
         {
             if (!_recoveryAttemptsLoaded)
@@ -969,7 +1053,9 @@ internal static partial class AIrhythmDataState
                     if (TryLoadVerifiedRecoveryManifest(context))
                     {
                         _recoveryAttemptsLoaded = true;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         previouslyPersisted = _recoveryIndexedTotal;
+#endif
                     }
                     else
                     {
@@ -1002,7 +1088,9 @@ internal static partial class AIrhythmDataState
                         }
                     }
                     _recoveryAttemptsLoaded = true;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     previouslyPersisted = RecoveryAttempts.Count;
+#endif
                     }
                 }
                 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -1025,7 +1113,9 @@ internal static partial class AIrhythmDataState
         }
         var updatedMonths = new HashSet<string>(StringComparer.Ordinal);
         lock (Gate) updatedMonths.UnionWith(_recoveryDirtyMonths);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var added = 0;
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         // Per-programme evidence is emitted only for new defective attempts and
         // only AFTER the authoritative month has passed readback verification.
@@ -1055,7 +1145,8 @@ internal static partial class AIrhythmDataState
                     item.DropCount, item.ErrorCount, item.ScrambleCount,
                     item.QualityDataAvailable, item.QualitySource ?? "",
                     item.Succeeded, item.ResultFinalized, item.QualityCompleteness ?? "", item.Genre ?? "",
-                    item.ReservationId ?? "", item.RecordingId ?? "");
+                    item.ReservationId ?? "", item.RecordingId ?? "",
+                    item.TargetServiceScrambleCount);
                 var rowMonth = row.Start.ToString("yyyy-MM", CultureInfo.InvariantCulture);
                 // No reason to create an empty month for an ordinary successful recording.
                 if (!AIrhythmRecoveryEvidencePolicy.IsDefective(item)
@@ -1127,13 +1218,17 @@ internal static partial class AIrhythmDataState
                 RecoveryAttempts[identity] = row;
                 bucket.Add(identity, row);
                 updatedMonths.Add(rowMonth);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 added++;
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 newlyAddedAttempts.Add(row);
 #endif
             }
         }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var verified = 0;
+#endif
         foreach (var month in updatedMonths)
         {
             AIrhythmRecoveryAttempt[] rows;
@@ -1221,7 +1316,9 @@ internal static partial class AIrhythmDataState
                 if (!_recoveryLazyIndexed)
                     RecoveryMonthSourceRevisions[month] = checkedValue.Value.Revision;
                 }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 verified++;
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 verifiedWriteMonths.Add(month);
 #endif
@@ -1417,7 +1514,7 @@ internal static partial class AIrhythmDataState
                 fact.ReservationOriginKnown, fact.ReservationIntent, fact.ReservationSource);
 
     // The Host's reservation history is the only way to resolve a legacy fact that arrived
-    // before this plugin tracked origin. An ID alone is insufficient: validate station and slot.
+    // before this plugin tracked origin. An ID alone is insufficient: validate the occurrence.
     private static int ReconcileRecordingOrigins(
         ITvAirPluginRuntimeContext context, IReadOnlyList<TvAirReservationDto> reservations)
     {
@@ -1435,18 +1532,28 @@ internal static partial class AIrhythmDataState
                 if (byId.TryGetValue(fact.ReservationId, out var candidates))
                 {
                     var recording = FromRecordingFact(fact);
-                    var origin = candidates.FirstOrDefault(x => RecordingBelongsToReservationOccurrence(recording, x));
+                    var origin = FindVerifiedRecordingOrigin(recording, candidates, fact.ReservationCreatedAt);
                     // A verified exclusion overrides stale previously admitted provenance.
-                    if (origin is not null && (!fact.ReservationOriginKnown
-                        || fact.ReservationIntent != origin.Intent
-                        || !string.Equals(fact.ReservationSource, origin.Source, StringComparison.OrdinalIgnoreCase)))
-                        fact = fact with
-                        {
-                            ReservationOriginKnown = true,
-                            ReservationIntent = origin.Intent,
-                            ReservationSource = origin.Source
-                        };
+                    if (origin is not null)
+                    {
+                        var source = AIrhythmPreferenceOriginPolicy.RecordingSource(recording, origin);
+                        // A saved recovery origin remains authoritative after the Host's reservation history expires.
+                        if (AIrhythmPreferenceOriginPolicy.IsRecoverySource(fact.ReservationSource))
+                            source = fact.ReservationSource;
+                        if (!fact.ReservationOriginKnown || fact.ReservationIntent != origin.Intent
+                            || !string.Equals(fact.ReservationSource, source, StringComparison.OrdinalIgnoreCase)
+                            || (fact.ReservationCreatedAt is null && origin.CreatedAt != default))
+                            fact = fact with
+                            {
+                                ReservationOriginKnown = true,
+                                ReservationIntent = origin.Intent,
+                                ReservationSource = source,
+                                ReservationCreatedAt = fact.ReservationCreatedAt ?? (origin.CreatedAt == default ? (DateTimeOffset?)null : origin.CreatedAt)
+                            };
+                    }
                 }
+                if (IsRecoveryReservation(FromRecordingFact(fact)))
+                    fact = fact with { ReservationOriginKnown = true, ReservationSource = AIrhythmPreferenceOriginPolicy.RecoverySource };
                 // Provenance is retained even when excluded. Removing the underlying historical fact
                 // would irreversibly destroy evidence needed for later origin reconciliation and backup.
                 // Only the admission projection and accounted receipt can change.
@@ -1477,6 +1584,7 @@ internal static partial class AIrhythmDataState
         return changed;
     }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     private static IReadOnlyList<TvAirRecordingHistoryDto> SelectAdmittedHostHistory(
         IReadOnlyList<TvAirRecordingHistoryDto> history,
         IReadOnlyList<TvAirReservationDto> origins)
@@ -1490,7 +1598,7 @@ internal static partial class AIrhythmDataState
             TvAirReservationDto? origin = null;
             if (!string.IsNullOrWhiteSpace(recording.ReservationId)
                 && byId.TryGetValue(recording.ReservationId, out var matches))
-                origin = matches.FirstOrDefault(x => RecordingBelongsToReservationOccurrence(recording, x));
+                origin = FindVerifiedRecordingOrigin(recording, matches);
             if (origin is not null)
             {
                 if (AIrhythmPreferenceOriginPolicy.AllowsReservation(origin)) admitted.Add(recording);
@@ -1500,6 +1608,7 @@ internal static partial class AIrhythmDataState
         }
         return admitted;
     }
+#endif
 
     private static int MergeFinalizedRecordingFacts(
         ITvAirPluginRuntimeContext context,
@@ -1509,8 +1618,7 @@ internal static partial class AIrhythmDataState
         if (!EnsureRecordingFactsLoaded(context))
             return 0;
         var resetCutoff = GetDataResetCutoff(context);
-        // Reservation IDs are not globally unique. Verify the original service and broadcast slot before
-        // attaching any source; a same-ID programme from a later week is not a match.
+        // Resolve original service and occurrence before attaching provenance; a reused ID is not proof.
         var reservationsById = (reservationRecords ?? Array.Empty<TvAirReservationDto>())
             .Where(x => !string.IsNullOrWhiteSpace(x.ReservationId))
             .GroupBy(x => x.ReservationId, StringComparer.OrdinalIgnoreCase)
@@ -1533,7 +1641,7 @@ internal static partial class AIrhythmDataState
                 TvAirReservationDto? matchingReservation = null;
                 if (!string.IsNullOrWhiteSpace(item.ReservationId)
                     && reservationsById.TryGetValue(item.ReservationId, out var candidates))
-                    matchingReservation = candidates.FirstOrDefault(x => RecordingBelongsToReservationOccurrence(item, x));
+                    matchingReservation = FindVerifiedRecordingOrigin(item, candidates);
                 // Preserve raw verified/excluded and unresolved recording facts without teaching from them.
                 // The common admission gate alone owns all productive snapshots and aggregates.
                 var fact = ToRecordingFact(item, matchingReservation);
@@ -1600,7 +1708,7 @@ internal static partial class AIrhythmDataState
 
     // Journal rows are retained independently of positive learning. Read only relevant months from
     // the verified index, using episode NUMBER as a coarse filter; the canonical full-content
-    // identity in Discovery is still the authority. Unnumbered film rows must also be considered.
+    // identity in Discovery is still the authority. Unnumbered films and standalone rows must also be considered.
     private static IReadOnlyList<TvAirRecordingHistoryDto> GetPersistedRecoveryHistory(
         ITvAirPluginRuntimeContext context, IReadOnlyList<TvAirProgramEventDto> future)
     {
@@ -1697,110 +1805,28 @@ internal static partial class AIrhythmDataState
         return Array.Empty<TvAirRecordingHistoryDto>();
     }
 
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-    internal static void ReportEvidenceCalibrationMemory()
+    private static void RemoveRetiredCalibration(ITvAirPluginRuntimeContext context)
     {
-        ITvAirPluginRuntimeContext? context;
-        lock (Gate) context = _runtimeContext;
-        if (context is null) return;
-        AIrhythmEvidenceCalibrationState state = new(EvidenceCalibrationSchemaVersion, 0, DateTimeOffset.MinValue, Array.Empty<string>(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         try
         {
-            var stored = context.Storage.Get(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey);
-            if (stored.Succeeded && stored.Value is not null)
-            {
-                var json = stored.Value.Value?.ToString();
-                if (!string.IsNullOrWhiteSpace(json))
-                    state = JsonSerializer.Deserialize<AIrhythmEvidenceCalibrationState>(json, JsonOptions) ?? state;
-            }
+            if (context.Storage.Exists(LearnedUserModelStorageNamespace, RetiredCalibrationStorageKey)
+                && !context.Storage.Delete(LearnedUserModelStorageNamespace, RetiredCalibrationStorageKey, expectedRevision: null).Succeeded)
+                throw new InvalidOperationException("Retired diagnostic storage could not be removed");
         }
-        catch { }
-        if (state.SchemaVersion != EvidenceCalibrationSchemaVersion)
-            state = new(EvidenceCalibrationSchemaVersion, 0, DateTimeOffset.MinValue, Array.Empty<string>(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        static double Mean(double total, long count) => count <= 0 ? 0.0d : total / count;
-        var n = state.SampleCount;
-        WriteDeveloperLog($"EVIDENCE_CALIBRATION_MEMORY result=OK samples={n} meanSelectedStrength=[identity:{Mean(state.IdentitySelectedStrengthTotal,n):0.000},content:{Mean(state.ContentSelectedStrengthTotal,n):0.000},context:{Mean(state.ContextSelectedStrengthTotal,n):0.000},explicit:{Mean(state.ExplicitSelectedStrengthTotal,n):0.000}] meanBackgroundStrength=[identity:{Mean(state.IdentityBackgroundStrengthTotal,n):0.000},content:{Mean(state.ContentBackgroundStrengthTotal,n):0.000},context:{Mean(state.ContextBackgroundStrengthTotal,n):0.000},explicit:{Mean(state.ExplicitBackgroundStrengthTotal,n):0.000}] meanDiscriminativeLift=[identity:{Mean(state.IdentitySelectedStrengthTotal-state.IdentityBackgroundStrengthTotal,n):0.000},content:{Mean(state.ContentSelectedStrengthTotal-state.ContentBackgroundStrengthTotal,n):0.000},context:{Mean(state.ContextSelectedStrengthTotal-state.ContextBackgroundStrengthTotal,n):0.000},explicit:{Mean(state.ExplicitSelectedStrengthTotal-state.ExplicitBackgroundStrengthTotal,n):0.000}] meanConfidence=[identity:{Mean(state.IdentityConfidenceTotal,n):0.000},content:{Mean(state.ContentConfidenceTotal,n):0.000},context:{Mean(state.ContextConfidenceTotal,n):0.000},explicit:{Mean(state.ExplicitConfidenceTotal,n):0.000}] target=positive_reservation_prechoice_only availabilityBaseline=current_scored_population targetLeakagePrevented=True negativePreferenceInference=False persistence=plugin_storage shadowOnly=True productionMutation=False");
+        catch (Exception ex) { ReportFailure(context, "retiredCalibrationCleanup", ex); }
     }
 
-    private static void ObserveEvidenceCalibrationFromRuntimeEvent(ITvAirPluginRuntimeContext context, string eventType, PluginEventEnvelope envelope, TvAirReservationDto? resolvedAddedReservation)
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+    private static void ObserveEvidenceCalibrationFromRuntimeEvent(ITvAirPluginRuntimeContext context,
+        string eventType, PluginEventEnvelope envelope, TvAirReservationDto? resolvedAddedReservation)
     {
-        if (!string.Equals(eventType, "ReservationAdded", StringComparison.OrdinalIgnoreCase))
-            return;
+        if (!string.Equals(eventType, "ReservationAdded", StringComparison.OrdinalIgnoreCase)) return;
         var reservation = resolvedAddedReservation;
         if (reservation is null || string.IsNullOrWhiteSpace(reservation.ReservationId)
-            || !AIrhythmPreferenceOriginPolicy.AllowsReservation(reservation))
-        {
-            WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=SKIPPED observation={envelope.EntityId ?? "-"} reason=reservation_payload_unresolved targetLeakagePrevented=True nonSelectionNegative=False scoreMutation=False");
-            return;
-        }
-        var observationId = $"reservation:{reservation.ReservationId.Trim()}";
-        if (!AIrhythmRecommendationEngine.TryGetPreChoiceCalibrationCandidate(reservation, out var candidate))
-        {
-            WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=SKIPPED observation={observationId} reason=no_prechoice_scored_candidate targetLeakagePrevented=True nonSelectionNegative=False scoreMutation=False");
-            return;
-        }
-
-        AIrhythmEvidenceCalibrationState state = new(
-            EvidenceCalibrationSchemaVersion, 0, DateTimeOffset.MinValue, Array.Empty<string>(),
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        try
-        {
-            var stored = context.Storage.Get(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey);
-            if (stored.Succeeded && stored.Value is not null)
-            {
-                var json = stored.Value.Value?.ToString();
-                if (!string.IsNullOrWhiteSpace(json))
-                    state = JsonSerializer.Deserialize<AIrhythmEvidenceCalibrationState>(json, JsonOptions) ?? state;
-            }
-        }
-        catch { }
-        if (state.SchemaVersion != EvidenceCalibrationSchemaVersion)
-            state = new(EvidenceCalibrationSchemaVersion, 0, DateTimeOffset.MinValue, Array.Empty<string>(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        var seen = new HashSet<string>(state.SeenObservationIds ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
-        if (!seen.Add(observationId))
-        {
-            WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=SKIPPED observation={observationId} reason=already_seen targetLeakagePrevented=True nonSelectionNegative=False scoreMutation=False");
-            return;
-        }
-        var now = DateTimeOffset.Now;
+            || !AIrhythmPreferenceOriginPolicy.AllowsReservation(reservation)) return;
+        if (!AIrhythmRecommendationEngine.TryGetPreChoiceCalibrationCandidate(reservation, out var candidate)) return;
         var groups = candidate.Groups;
-        var nextSeen = seen.TakeLast(EvidenceCalibrationSeenLimit).ToArray();
-        var next = state with
-        {
-            SampleCount = state.SampleCount + 1,
-            UpdatedAt = now,
-            SeenObservationIds = nextSeen,
-            IdentitySelectedStrengthTotal = state.IdentitySelectedStrengthTotal + groups.IdentityStrength,
-            ContentSelectedStrengthTotal = state.ContentSelectedStrengthTotal + groups.ContentStrength,
-            ContextSelectedStrengthTotal = state.ContextSelectedStrengthTotal + groups.ContextStrength,
-            ExplicitSelectedStrengthTotal = state.ExplicitSelectedStrengthTotal + groups.ExplicitStrength,
-            IdentityConfidenceTotal = state.IdentityConfidenceTotal + groups.IdentityConfidence,
-            ContentConfidenceTotal = state.ContentConfidenceTotal + groups.ContentConfidence,
-            ContextConfidenceTotal = state.ContextConfidenceTotal + groups.ContextConfidence,
-            ExplicitConfidenceTotal = state.ExplicitConfidenceTotal + groups.ExplicitConfidence,
-            IdentityBackgroundStrengthTotal = state.IdentityBackgroundStrengthTotal + candidate.BackgroundIdentityStrength,
-            ContentBackgroundStrengthTotal = state.ContentBackgroundStrengthTotal + candidate.BackgroundContentStrength,
-            ContextBackgroundStrengthTotal = state.ContextBackgroundStrengthTotal + candidate.BackgroundContextStrength,
-            ExplicitBackgroundStrengthTotal = state.ExplicitBackgroundStrengthTotal + candidate.BackgroundExplicitStrength
-        };
-        try
-        {
-            var written = context.Storage.Set(LearnedUserModelStorageNamespace, EvidenceCalibrationStorageKey, JsonSerializer.Serialize(next, JsonOptions), expectedRevision: null);
-            if (!written.Succeeded)
-            {
-                WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=SAVE_ERROR observation={observationId} samples={state.SampleCount} targetLeakagePrevented=True scoreMutation=False");
-                return;
-            }
-        }
-        catch (Exception ex)
-        {
-            WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=SAVE_ERROR observation={observationId} type={ex.GetType().Name} samples={state.SampleCount} targetLeakagePrevented=True scoreMutation=False");
-            return;
-        }
-        static double Mean(double total, long count) => count <= 0 ? 0.0d : total / count;
-        var n = next.SampleCount;
-        WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=OBSERVED observation={observationId} candidates={candidate.CandidateCount} selectedStrength=[identity:{groups.IdentityStrength:0.000},content:{groups.ContentStrength:0.000},context:{groups.ContextStrength:0.000},explicit:{groups.ExplicitStrength:0.000}] confidence=[identity:{groups.IdentityConfidence:0.000},content:{groups.ContentConfidence:0.000},context:{groups.ContextConfidence:0.000},explicit:{groups.ExplicitConfidence:0.000}] backgroundStrength=[identity:{candidate.BackgroundIdentityStrength:0.000},content:{candidate.BackgroundContentStrength:0.000},context:{candidate.BackgroundContextStrength:0.000},explicit:{candidate.BackgroundExplicitStrength:0.000}] lift=[identity:{groups.IdentityStrength-candidate.BackgroundIdentityStrength:0.000},content:{groups.ContentStrength-candidate.BackgroundContentStrength:0.000},context:{groups.ContextStrength-candidate.BackgroundContextStrength:0.000},explicit:{groups.ExplicitStrength-candidate.BackgroundExplicitStrength:0.000}] provenance=[identity:{groups.IdentityProvenance},content:{groups.ContentProvenance},context:{groups.ContextProvenance},explicit:{groups.ExplicitProvenance}] targetLeakagePrevented=prechoice_score_cache nonSelectionNegative=False scoreMutation=False");
-        WriteDeveloperLog($"EVIDENCE_CALIBRATION_MEMORY result=OK samples={n} meanSelectedStrength=[identity:{Mean(next.IdentitySelectedStrengthTotal,n):0.000},content:{Mean(next.ContentSelectedStrengthTotal,n):0.000},context:{Mean(next.ContextSelectedStrengthTotal,n):0.000},explicit:{Mean(next.ExplicitSelectedStrengthTotal,n):0.000}] meanBackgroundStrength=[identity:{Mean(next.IdentityBackgroundStrengthTotal,n):0.000},content:{Mean(next.ContentBackgroundStrengthTotal,n):0.000},context:{Mean(next.ContextBackgroundStrengthTotal,n):0.000},explicit:{Mean(next.ExplicitBackgroundStrengthTotal,n):0.000}] meanDiscriminativeLift=[identity:{Mean(next.IdentitySelectedStrengthTotal-next.IdentityBackgroundStrengthTotal,n):0.000},content:{Mean(next.ContentSelectedStrengthTotal-next.ContentBackgroundStrengthTotal,n):0.000},context:{Mean(next.ContextSelectedStrengthTotal-next.ContextBackgroundStrengthTotal,n):0.000},explicit:{Mean(next.ExplicitSelectedStrengthTotal-next.ExplicitBackgroundStrengthTotal,n):0.000}] meanConfidence=[identity:{Mean(next.IdentityConfidenceTotal,n):0.000},content:{Mean(next.ContentConfidenceTotal,n):0.000},context:{Mean(next.ContextConfidenceTotal,n):0.000},explicit:{Mean(next.ExplicitConfidenceTotal,n):0.000}] interpretation=availability_adjusted_positive_selection_shadow negativePreferenceInference=False productionMutation=False");
+        WriteDeveloperLog($"EVIDENCE_CALIBRATION_SAMPLE result=OBSERVED candidates={candidate.CandidateCount} selectedStrength=[identity:{groups.IdentityStrength:0.000},content:{groups.ContentStrength:0.000},context:{groups.ContextStrength:0.000},explicit:{groups.ExplicitStrength:0.000}] targetLeakagePrevented=prechoice_score_cache nonSelectionNegative=False scoreMutation=False persistence=none");
     }
 #endif
 

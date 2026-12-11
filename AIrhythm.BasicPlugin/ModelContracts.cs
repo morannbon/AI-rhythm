@@ -220,7 +220,8 @@ internal sealed record AIrhythmRuntimeSnapshot(
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     , AIrhythmRuntimeDiagnostics Diagnostics
 #endif
-    , IReadOnlyList<TvAirRecordingHistoryDto>? RecoveryCleanHistory = null);
+    , IReadOnlyList<TvAirRecordingHistoryDto>? RecoveryCleanHistory = null,
+    long ReservationEvidenceGeneration = -1);
 internal sealed record AIrhythmSaveResult(bool Success, string Message, bool Changed = true);
 internal sealed record AIrhythmBackupEnvelope(
     int FormatVersion,
@@ -236,11 +237,9 @@ internal readonly record struct AIrhythmUsageTotals(long RecordingTotal, long Re
 // Version 1 の保存値は後方互換で読み込み、過去の欠落を推定加算しない。
 internal sealed record AIrhythmUsageCounterState(
     long RecordingTotal,
-    long ReservationTotal,
     int Version = 1,
     DateTimeOffset? RecordingAccountingStart = null,
-    string[]? CountedRecordingKeys = null,
-    string[]? CountedReservationKeys = null);
+    string[]? CountedRecordingKeys = null);
 internal readonly record struct AIrhythmServiceIdentity(int NetworkId, int TransportStreamId, int ServiceId)
 {
     public bool IsValid => NetworkId > 0 && TransportStreamId > 0 && ServiceId > 0;
@@ -401,24 +400,6 @@ internal readonly record struct AIrhythmEvidenceCalibrationCandidate(
     double BackgroundContextStrength,
     double BackgroundExplicitStrength,
     int CandidateCount);
-
-internal sealed record AIrhythmEvidenceCalibrationState(
-    int SchemaVersion,
-    long SampleCount,
-    DateTimeOffset UpdatedAt,
-    string[] SeenObservationIds,
-    double IdentitySelectedStrengthTotal,
-    double ContentSelectedStrengthTotal,
-    double ContextSelectedStrengthTotal,
-    double ExplicitSelectedStrengthTotal,
-    double IdentityConfidenceTotal,
-    double ContentConfidenceTotal,
-    double ContextConfidenceTotal,
-    double ExplicitConfidenceTotal,
-    double IdentityBackgroundStrengthTotal,
-    double ContentBackgroundStrengthTotal,
-    double ContextBackgroundStrengthTotal,
-    double ExplicitBackgroundStrengthTotal);
 
 internal readonly record struct AIrhythmLearnedAffinityContext(
     AIrhythmLearnedUserModelState Model,

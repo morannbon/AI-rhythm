@@ -922,13 +922,6 @@ internal static partial class AIrhythmDataState
         }
     }
 
-    private static void ReportSnapshot(ITvAirPluginRuntimeContext context, AIrhythmRuntimeSnapshot snapshot)
-    {
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        ReportDeveloperSnapshot(context, snapshot);
-#endif
-    }
-
     private static void ReportFailure(ITvAirPluginRuntimeContext context, string phase, Exception exception)
     {
         try

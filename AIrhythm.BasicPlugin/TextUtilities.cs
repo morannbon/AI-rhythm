@@ -628,3 +628,45 @@ internal static class AIrhythmText
     }
 
 }
+
+// Bounded exact-input memoization for immutable title-only transformations.
+// Computation runs outside the lock; no cache lock is held during nested parsing.
+internal sealed class AIrhythmTitleTransformCache<TKey, TValue> where TKey : notnull
+{
+    private const int EntryLimit = 50000;
+    private const int CharacterLimit = 4000000;
+    private const int MaxInputLength = 4096;
+    private readonly object _gate = new();
+    private readonly Dictionary<TKey, (TValue Value, LinkedListNode<TKey> Node, int Length)> _items = new();
+    private readonly LinkedList<TKey> _order = new();
+    private int _characters;
+
+    internal TValue GetOrAdd(TKey key, int length, Func<TKey, TValue> compute)
+    {
+        if (length > MaxInputLength) return compute(key);
+        lock (_gate)
+        {
+            if (_items.TryGetValue(key, out var hit))
+            {
+                _order.Remove(hit.Node);
+                _order.AddLast(hit.Node);
+                return hit.Value;
+            }
+        }
+        var value = compute(key);
+        lock (_gate)
+        {
+            if (_items.TryGetValue(key, out var existing)) return existing.Value;
+            while (_order.First is { } oldest &&
+                   (_items.Count >= EntryLimit || _characters + length > CharacterLimit))
+            {
+                _characters -= _items[oldest.Value].Length;
+                _items.Remove(oldest.Value);
+                _order.RemoveFirst();
+            }
+            _items.Add(key, (value, _order.AddLast(key), length));
+            _characters += length;
+        }
+        return value;
+    }
+}

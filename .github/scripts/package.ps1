@@ -31,7 +31,7 @@ if($spec.Name -eq 'AI-rhythm'){Copy-Item -LiteralPath (Join-Path $PSScriptRoot '
 $($spec.Name) v$($spec.Version) ($Platform)
 
 Visual Studioによるビルドは不要です。
-TvAIr v1.2.15以上が必要です。TvAIrと同じアーキテクチャを選んでください。TvAIrを終了してAIrhythm.BasicPlugin.dllをTvAIrのPluginsフォルダへ配置してください。更新時は既存DLLを上書きしてください。
+TvAIr v1.3.3以降が必要です。TvAIrと同じアーキテクチャを選んでください。TvAIrを終了してAIrhythm.BasicPlugin.dllをTvAIrのPluginsフォルダへ配置してください。更新時は既存DLLを上書きしてください。
 詳しい導入方法と利用条件はREADMEを確認してください。
 "@ | Set-Content -LiteralPath (Join-Path $out 'INSTALL.txt') -Encoding utf8
 Compress-Archive -Path "$out/*" -DestinationPath "package/$($spec.Name)_v$($spec.Version)_$Platform.zip"

@@ -55,14 +55,13 @@ internal static partial class AIrhythmDataState
             var stored = new Dictionary<string, (bool Descriptive, bool Continuation)>(StringComparer.Ordinal);
             try
             {
-                var exists = context.Storage.Exists(NormalizationLearnerStorageNamespace,
-                    QuotedDescriptionRoleEvidenceStorageKey);
                 var read = context.Storage.Get(NormalizationLearnerStorageNamespace,
                     QuotedDescriptionRoleEvidenceStorageKey);
                 var json = read.Succeeded ? read.Value?.Value?.ToString() : null;
                 // Read errors, corrupt data, or a future incompatible schema are
                 // never grounds for replacing a user's accumulated evidence.
-                if (exists && string.IsNullOrWhiteSpace(json))
+                if ((!read.Succeeded && read.Error?.Code != TvAirErrorCode.EntityNotFound)
+                    || (read.Succeeded && string.IsNullOrWhiteSpace(json)))
                     return Count(current.Values);
                 if (!string.IsNullOrWhiteSpace(json))
                 {
@@ -159,12 +158,7 @@ internal static partial class AIrhythmDataState
             var state = JsonSerializer.Deserialize<NormalizationLearnerMemoryState>(json, JsonOptions);
             if (state?.SchemaVersion != NormalizationLearnerMemorySchemaVersion)
                 return Array.Empty<string>();
-            return (state.Observations ?? Array.Empty<NormalizationLearnerMemoryObservation>())
-                .Where(x => x.DistinctObservationDays > 0 && !string.IsNullOrWhiteSpace(x.ComparableTitle))
-                .Select(x => x.ComparableTitle)
-                .Distinct(StringComparer.Ordinal)
-                .Take(NormalizationLearnerMemoryLimit)
-                .ToArray();
+            return ProjectPersistedNormalizationTitles(state);
         }
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         catch (Exception ex)
@@ -179,15 +173,28 @@ internal static partial class AIrhythmDataState
         }
     }
 
-    internal static Dictionary<string, int> ObserveNormalizationLearnerTitles(IEnumerable<string> currentComparableTitles)
+    private static IReadOnlyList<string> ProjectPersistedNormalizationTitles(NormalizationLearnerMemoryState state)
+        => (state.Observations ?? Array.Empty<NormalizationLearnerMemoryObservation>())
+            .Where(x => x.DistinctObservationDays > 0 && !string.IsNullOrWhiteSpace(x.ComparableTitle))
+            .Select(x => x.ComparableTitle)
+            .Distinct(StringComparer.Ordinal)
+            .Take(NormalizationLearnerMemoryLimit)
+            .ToArray();
+
+    internal static Dictionary<string, int> ObserveNormalizationLearnerTitles(IEnumerable<string> currentComparableTitles,
+        out IReadOnlyList<string>? persistedTitles)
     {
+        persistedTitles = null;
+        NormalizationLearnerMemoryState? persistedState = null;
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
 
         var today = DateOnly.FromDateTime(DateTime.Now);
         var todayText = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerMemoryObservation>(StringComparer.Ordinal);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
+#endif
         var schemaMismatch = false;
 
         if (context is not null)
@@ -207,7 +214,10 @@ internal static partial class AIrhythmDataState
                                 continue;
                             observations[item.ComparableTitle] = item;
                         }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         loaded = observations.Count;
+#endif
+                        persistedState = state;
                     }
                     else if (state is not null)
                     {
@@ -271,6 +281,8 @@ internal static partial class AIrhythmDataState
 
         if (context is not null && (changed || schemaMismatch))
         {
+            // Do not pass tentative observations to other consumers on a failed commit.
+            persistedState = null;
             try
             {
                 var state = new NormalizationLearnerMemoryState(
@@ -281,12 +293,12 @@ internal static partial class AIrhythmDataState
                         .OrderBy(x => x.ComparableTitle, StringComparer.Ordinal)
                         .ToArray());
                 var json = JsonSerializer.Serialize(state, JsonOptions);
-                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var written = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey, json, expectedRevision: null);
+                if (written.Succeeded && string.Equals(written.Value?.Value?.ToString(), json, StringComparison.Ordinal))
+                    persistedState = state;
+                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 if (!written.Succeeded)
                     WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=WRITE_FAILED loaded={loaded} current={observations.Count} schemaMismatch={schemaMismatch} productionMutation=False");
-                #else
-                _ = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey, json, expectedRevision: null);
                 #endif
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -301,12 +313,19 @@ internal static partial class AIrhythmDataState
             }
         }
 
+        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var maxDays = observations.Count == 0 ? 0 : observations.Values.Max(x => x.DistinctObservationDays);
         var multiDay = observations.Values.Count(x => x.DistinctObservationDays >= 2);
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=OK loaded={loaded} stored={observations.Count} multiDayTitles={multiDay} maxObservationDays={maxDays} changed={changed} schema={NormalizationLearnerMemorySchemaVersion} logic=normalization_learner_v4_role_validation_temporal_memory storage=plugin_storage shadowOnly=False promotionConsumer=True productionMutation=strict_promotion_only scoreMutation=via_canonical_identity evidenceMutation=via_canonical_identity");
         #endif
 
+        // Reuse only the loaded or confirmed committed state during this render; otherwise the
+        // identity consumer reads the store normally. Never reuse across reset, restore or render.
+        if (persistedState is not null)
+            persistedTitles = ProjectPersistedNormalizationTitles(persistedState);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        WriteDeveloperLog($"NORMALIZATION_TITLE_MEMORY_REUSE result={(persistedTitles is null ? "FALLBACK" : "VERIFIED")} scope=single_render count={persistedTitles?.Count ?? 0}");
+#endif
         return observations.ToDictionary(x => x.Key, x => Math.Max(1, x.Value.DistinctObservationDays), StringComparer.Ordinal);
     }
 
@@ -330,7 +349,9 @@ internal static partial class AIrhythmDataState
             return;
 
         var observations = new Dictionary<string, NormalizationLearnerExternalStructuralObservation>(StringComparer.OrdinalIgnoreCase);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
+#endif
         var changed = false;
         try
         {
@@ -353,7 +374,9 @@ internal static partial class AIrhythmDataState
                         if (!string.IsNullOrWhiteSpace(item.EvidenceKey))
                             observations[item.EvidenceKey] = item;
                     }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     loaded = observations.Count;
+#endif
                 }
             }
         }
@@ -464,11 +487,11 @@ internal static partial class AIrhythmDataState
             }
         }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var supported = observations.Values.Count(x => string.Equals(x.Verdict, AIrhythmExternalEvidenceVerdict.Supported.ToString(), StringComparison.Ordinal));
         var conflicting = observations.Values.Count(x => string.Equals(x.Verdict, AIrhythmExternalEvidenceVerdict.Conflicting.ToString(), StringComparison.Ordinal));
         var unresolved = observations.Count - supported - conflicting;
         var providers = observations.Values.Select(x => x.ProviderId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"NORMALIZATION_LEARNER_EXTERNAL_STRUCTURAL_MEMORY result=OK loaded={loaded} stored={observations.Count} providers={providers} supported={supported} conflicting={conflicting} unresolved={unresolved} changed={changed} source=authorized_lookup_results persistence=plugin_storage networkRequestsAdded=False scoreMutation=False canonicalMutation=False decisionMutation=False");
         #endif
     }
@@ -534,7 +557,9 @@ internal static partial class AIrhythmDataState
             .Where(x => x.Keys.Count > 0)
             .ToArray();
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var matchedHypotheses = 0;
+#endif
         foreach (var hypothesis in hypotheses
             .Where(x => !string.IsNullOrWhiteSpace(x.HypothesisKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
             .GroupBy(x => x.HypothesisKey, StringComparer.Ordinal)
@@ -552,7 +577,9 @@ internal static partial class AIrhythmDataState
             if (matched.Length == 0)
                 continue;
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             matchedHypotheses++;
+#endif
             var providers = matched.Select(x => x.ProviderId).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             var reliability = providers.Length == 0 ? 0.5d : providers.Average(x => providerReliability.TryGetValue(x, out var value) ? value : 0.5d);
             var residual = 1.0d;
@@ -568,8 +595,8 @@ internal static partial class AIrhythmDataState
                 hypothesis.HypothesisKey, support, reliability, providers.Length, matched.Length, stage);
         }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var providerSummary = string.Join(",", providerReliability.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).Select(x => $"{x.Key}:{x.Value:0.000}"));
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"NORMALIZATION_LEARNER_EXTERNAL_STRUCTURAL_SUPPORT result=OBSERVED persistedEvidence={observations.Length} matchedHypotheses={matchedHypotheses} providers=[{providerSummary}] matching=canonical_or_alias_exact_normalized providerReliability=learned_supported_vs_conflicting_beta_prior networkRequestsAdded=False decisionMutation=False canonicalMutation=False scoreMutation=False");
         #endif
         return result;
@@ -583,7 +610,9 @@ internal static partial class AIrhythmDataState
 
         var todayText = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerLongTermObservation>(StringComparer.Ordinal);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
+#endif
         var schemaMismatch = false;
 
         if (context is not null)
@@ -615,7 +644,9 @@ internal static partial class AIrhythmDataState
                                 }
                                 : item;
                         }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         loaded = observations.Count;
+#endif
                         schemaMismatch = needsExternalRevalidation;
                     }
                     else if (state is not null)
@@ -779,11 +810,11 @@ internal static partial class AIrhythmDataState
                 item.LastRelation, item.LastQualityIssue, item.MeanExternalStructuralSupport, item.MeanExternalProviderReliability);
         }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var maxDays = snapshots.Count == 0 ? 0 : snapshots.Values.Max(x => x.DistinctObservationDays);
         var stable = snapshots.Values.Count(x => string.Equals(x.Stage, "stable", StringComparison.Ordinal));
         var drifting = snapshots.Values.Count(x => string.Equals(x.Stage, "drifting", StringComparison.Ordinal));
         var meanReliability = snapshots.Count == 0 ? 0.0d : snapshots.Values.Average(x => x.Reliability);
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"NORMALIZATION_LEARNER_LONGTERM_MEMORY result=OK loaded={loaded} stored={snapshots.Count} maxDays={maxDays} stable={stable} drifting={drifting} meanReliability={meanReliability:0.000} changed={changed} schema={NormalizationLearnerLongTermSchemaVersion} logic=normalization_learner_v11_persistent_daily_features_external_structural_support sameDayInflation=False decisionMutation=False shadowOnly=False promotionConsumer=True productionMutation=strict_promotion_only canonicalMutation=eligible_aliases_only scoreMutation=via_canonical_identity evidenceMutation=via_canonical_identity");
         #endif
         return snapshots;
@@ -797,7 +828,9 @@ internal static partial class AIrhythmDataState
 
         var todayText = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerHypothesisObservation>(StringComparer.Ordinal);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
+#endif
         var schemaMismatch = false;
 
         if (context is not null)
@@ -817,7 +850,9 @@ internal static partial class AIrhythmDataState
                                 continue;
                             observations[item.HypothesisKey] = item;
                         }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                         loaded = observations.Count;
+#endif
                     }
                     else if (state is not null)
                     {
@@ -982,11 +1017,11 @@ internal static partial class AIrhythmDataState
                 item.ConfidenceEwma, item.RoleFitnessEwma, stability, stage, item.LastDecision, item.LastRelation);
         }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var maxDays = snapshots.Count == 0 ? 0 : snapshots.Values.Max(x => x.DistinctObservationDays);
         var survivor = snapshots.Values.Count(x => string.Equals(x.Stage, "survivor", StringComparison.Ordinal));
         var contested = snapshots.Values.Count(x => string.Equals(x.Stage, "contested", StringComparison.Ordinal));
         var persistentReject = snapshots.Values.Count(x => string.Equals(x.Stage, "persistent_reject", StringComparison.Ordinal));
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"NORMALIZATION_LEARNER_HYPOTHESIS_MEMORY result=OK loaded={loaded} stored={snapshots.Count} maxDays={maxDays} survivors={survivor} contested={contested} persistentReject={persistentReject} changed={changed} schema={NormalizationLearnerHypothesisSchemaVersion} logic=normalization_learner_v5_hypothesis_survival sameDayInflation=False shadowOnly=False promotionConsumer=True productionMutation=strict_promotion_only canonicalMutation=eligible_aliases_only scoreMutation=via_canonical_identity evidenceMutation=via_canonical_identity");
         #endif
 
@@ -1009,11 +1044,7 @@ internal static partial class AIrhythmDataState
             if (state is null || state.SchemaVersion != NormalizationPromotionSchemaVersion
                 || !string.Equals(state.LogicVersion, NormalizationPromotionLogicVersion, StringComparison.Ordinal))
                 return new Dictionary<string, AIrhythmNormalizationPromotionEntry>(StringComparer.Ordinal);
-            return (state.Entries ?? Array.Empty<AIrhythmNormalizationPromotionEntry>())
-                .Where(x => !string.IsNullOrWhiteSpace(x.AliasKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
-                .GroupBy(x => x.AliasKey, StringComparer.Ordinal)
-                .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
-                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PromotedAt).First(), StringComparer.Ordinal);
+            return ProjectNormalizationPromotions(state);
         }
         catch
         {
@@ -1021,11 +1052,29 @@ internal static partial class AIrhythmDataState
         }
     }
 
-    internal static void UpdateNormalizationPromotions(IEnumerable<AIrhythmNormalizationPromotionSignal> signals)
+    private static IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry> ProjectNormalizationPromotions(AIrhythmNormalizationPromotionState state)
+        => (state.Entries ?? Array.Empty<AIrhythmNormalizationPromotionEntry>())
+                .Where(x => !string.IsNullOrWhiteSpace(x.AliasKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
+                .GroupBy(x => x.AliasKey, StringComparer.Ordinal)
+                .Where(g => g.Select(x => x.LearnedWork).Distinct(StringComparer.Ordinal).Count() == 1)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.PromotedAt).First(), StringComparer.Ordinal);
+
+    // Compare the complete persisted evidence except for timestamps assigned by this very operation.
+    // A removed alias, changed hypothesis/strength/day count, or changed provenance requires a real commit.
+    internal static bool NormalizationPromotionContentEquals(AIrhythmNormalizationPromotionState previous,
+        IReadOnlyList<AIrhythmNormalizationPromotionEntry> next)
+        => previous.SchemaVersion == NormalizationPromotionSchemaVersion
+            && string.Equals(previous.LogicVersion, NormalizationPromotionLogicVersion, StringComparison.Ordinal)
+            && previous.Entries is not null && previous.Entries.Length == next.Count
+            && previous.Entries.OrderBy(x => x.AliasKey, StringComparer.Ordinal)
+                .Zip(next, (oldEntry, newEntry) => (oldEntry with { PromotedAt = newEntry.PromotedAt }) == newEntry)
+                .All(equal => equal);
+
+    internal static IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry>? UpdateNormalizationPromotions(IEnumerable<AIrhythmNormalizationPromotionSignal> signals)
     {
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
-        if (context is null) return;
+        if (context is null) return null;
         var now = DateTimeOffset.Now;
         var entries = signals
             .Where(x => !string.IsNullOrWhiteSpace(x.AliasKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
@@ -1038,13 +1087,31 @@ internal static partial class AIrhythmDataState
             .ToArray();
         try
         {
+            var stored = context.Storage.Get(NormalizationPromotionStorageNamespace, NormalizationPromotionStorageKey);
+            if (!stored.Succeeded && stored.Error?.Code != TvAirErrorCode.EntityNotFound)
+                return null;
+            var priorJson = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
+            if (stored.Succeeded && string.IsNullOrWhiteSpace(priorJson))
+                return null;
+            var prior = string.IsNullOrWhiteSpace(priorJson) ? null
+                : JsonSerializer.Deserialize<AIrhythmNormalizationPromotionState>(priorJson, JsonOptions);
+            if (prior is not null && NormalizationPromotionContentEquals(prior, entries))
+            {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                WriteDeveloperLog($"NORMALIZATION_PROMOTION_MEMORY result=UNCHANGED active={entries.Length} writeSkipped=True scope=exact_evidence");
+#endif
+                return ProjectNormalizationPromotions(prior);
+            }
             var state = new AIrhythmNormalizationPromotionState(
                 NormalizationPromotionSchemaVersion, NormalizationPromotionLogicVersion, now, entries);
+            var json = JsonSerializer.Serialize(state, JsonOptions);
             var written = context.Storage.Set(NormalizationPromotionStorageNamespace, NormalizationPromotionStorageKey,
-                JsonSerializer.Serialize(state, JsonOptions), expectedRevision: null);
+                json, expectedRevision: stored.Succeeded ? stored.Value?.Revision : null);
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             WriteDeveloperLog($"NORMALIZATION_PROMOTION_MEMORY result={(written.Succeeded ? "OK" : "WRITE_FAILED")} active={entries.Length} schema={NormalizationPromotionSchemaVersion} logic={NormalizationPromotionLogicVersion} rollback=replace_with_current_strict_consensus provenance=True");
             #endif
+            if (written.Succeeded && string.Equals(written.Value?.Value?.ToString(), json, StringComparison.Ordinal))
+                return ProjectNormalizationPromotions(state);
         }
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         catch (Exception ex)
@@ -1056,6 +1123,8 @@ internal static partial class AIrhythmDataState
             WriteDeveloperLog($"NORMALIZATION_PROMOTION_MEMORY result=WRITE_ERROR type={ex.GetType().Name}");
             #endif
         }
+        // Failed or unverified writes are never used as production identity evidence.
+        return null;
     }
 
 }
