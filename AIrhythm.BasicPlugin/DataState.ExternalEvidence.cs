@@ -945,7 +945,7 @@ internal static partial class AIrhythmDataState
         }
         // 保存・読込 — Release the previous snapshot/recommendation graph immediately. Do this outside Gate to keep
         // the lock order one-way (Score cache -> DataState Gate) and avoid deadlock.
-        AIrhythmRecommendationEngine.InvalidateScoreResultCache();
+        AIrhythmRecommendationEngine.InvalidateScoreResultCache(keepTermMatches: eventType == "ManualRefresh");
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         LogSnapshotInvalidated(eventType);
 #endif

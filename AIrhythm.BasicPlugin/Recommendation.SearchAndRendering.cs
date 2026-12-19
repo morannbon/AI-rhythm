@@ -110,7 +110,7 @@ internal static partial class AIrhythmRecommendationEngine
         var candidates = new List<(AIrhythmRecommendation Item, int Score, string Reason)>();
         foreach (var item in recommendations)
         {
-            var ev = item.EventIdentity is null ? null : snapshot.Events.FirstOrDefault(x => EventIdentityOf(x) == item.EventIdentity);
+            var ev = identityContext.FindRenderEvent(snapshot, item.EventIdentity);
             var end = ev?.End ?? item.Start.AddHours(1);
             var minutes = Math.Max(1, (end - item.Start).TotalMinutes);
             var text = $"{item.Title} {item.ServiceName} {item.Genre} {ev?.Summary} {ev?.Detail}";
@@ -226,9 +226,7 @@ internal static partial class AIrhythmRecommendationEngine
             for (var i = 0; i < selected.Count; i++)
             {
                 var candidate = selected[i];
-                var selectedEvent = candidate.Item.EventIdentity is null
-                    ? null
-                    : snapshot.Events.FirstOrDefault(x => EventIdentityOf(x) == candidate.Item.EventIdentity);
+                var selectedEvent = identityContext.FindRenderEvent(snapshot, candidate.Item.EventIdentity);
                 var pickLink = string.Empty;
                 if (selectedEvent is not null && !string.IsNullOrWhiteSpace(selectedEvent.EventId))
                 {

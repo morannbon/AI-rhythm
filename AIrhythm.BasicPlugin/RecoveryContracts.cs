@@ -119,9 +119,6 @@ internal static class AIrhythmRecoveryEvidencePolicy
             && Regex.IsMatch(item.QualityCompleteness?.Trim() ?? string.Empty,
                 @"^(?:complete|completed|full|all|verified|完全|全項目)$", RegexOptions.IgnoreCase);
 
-    internal static bool StillUnresolved(DateTimeOffset defectiveStart, DateTimeOffset? laterCleanStart)
-        => laterCleanStart is null || laterCleanStart.Value <= defectiveStart;
-
     internal static bool IsLaterFutureBroadcast(DateTimeOffset defectiveStart,
         DateTimeOffset candidateStart, DateTimeOffset now)
         => candidateStart > defectiveStart && candidateStart > now;

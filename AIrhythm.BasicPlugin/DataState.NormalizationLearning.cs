@@ -554,8 +554,8 @@ internal static partial class AIrhythmDataState
                     .Distinct(StringComparer.Ordinal)
                     .ToHashSet(StringComparer.Ordinal)
             })
-            .Where(x => x.Keys.Count > 0)
-            .ToArray();
+            .SelectMany(row => row.Keys.Select(key => (Key: key, Row: row)))
+            .ToLookup(pair => pair.Key, pair => pair.Row, StringComparer.Ordinal);
 
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var matchedHypotheses = 0;
@@ -569,8 +569,9 @@ internal static partial class AIrhythmDataState
             if (workKey.Length == 0)
                 continue;
 
-            var matched = indexed
-                .Where(x => x.Keys.Contains(workKey))
+            if (!indexed.Contains(workKey))
+                continue;
+            var matched = indexed[workKey]
                 .GroupBy(x => $"{x.Observation.ProviderId}|{x.Observation.EntityId}|{AIrhythmRecommendationEngine.ExternalPreEvaluationTitleKey(x.Observation.CanonicalTitle)}", StringComparer.OrdinalIgnoreCase)
                 .Select(g => g.OrderByDescending(x => x.Observation.Confidence).First().Observation)
                 .ToArray();

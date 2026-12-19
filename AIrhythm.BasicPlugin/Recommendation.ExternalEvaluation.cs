@@ -366,6 +366,25 @@ internal static partial class AIrhythmRecommendationEngine
 
     internal sealed class AIrhythmEvidenceIdentityContext
     {
+        // This context belongs to one render. Preserve FirstOrDefault for duplicate EPG identities.
+        private Dictionary<AIrhythmEventIdentity, TvAirProgramEventDto>? _renderEvents;
+
+        internal TvAirProgramEventDto? FindRenderEvent(AIrhythmRuntimeSnapshot snapshot, AIrhythmEventIdentity? key)
+        {
+            if (key is null) return null;
+            if (_renderEvents is null)
+            {
+                var events = new Dictionary<AIrhythmEventIdentity, TvAirProgramEventDto>();
+                foreach (var program in snapshot.Events)
+                    events.TryAdd(EventIdentityOf(program), program);
+                _renderEvents = events;
+            }
+            return _renderEvents.TryGetValue(key, out var programEvent) ? programEvent : null;
+        }
+
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        internal string ScoreReuseDetail { get; set; } = "unavailable";
+#endif
         public AIrhythmEvidenceIdentityContext(
             IReadOnlyDictionary<string, int[]> numericLocalValuesByService,
             IReadOnlyDictionary<string, int[]> numericEvidenceValuesByService,

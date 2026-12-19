@@ -2,6 +2,18 @@ namespace AIrhythm.BasicPlugin;
 
 internal static partial class AIrhythmRecommendationEngine
 {
+    private const int RecoveryPageSize = 6;
+
+    internal static (int Page, int PageCount, int Offset, int Count) RecoveryPageBounds(int total, string? requested)
+    {
+        if (total <= 0) return (1, 1, 0, 0);
+        var pageCount = 1 + (total - 1) / RecoveryPageSize;
+        var page = int.TryParse(requested, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+            ? Math.Clamp(parsed, 1, pageCount) : 1;
+        var offset = (page - 1) * RecoveryPageSize;
+        return (page, pageCount, offset, Math.Min(RecoveryPageSize, total - offset));
+    }
+
     private static string BuildDiscovery(
         RuntimeUiRenderContext context,
         AIrhythmRuntimeSnapshot snapshot,
@@ -37,12 +49,8 @@ internal static partial class AIrhythmRecommendationEngine
             .ToArray();
         var reserved = reservedWorks.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var recorded = recordedWorks.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var eventMap = snapshot.Events
-            .GroupBy(EventIdentityOf)
-            .ToDictionary(x => x.Key, x => x.First());
-
         TvAirProgramEventDto? EventOf(AIrhythmRecommendation item)
-            => item.EventIdentity is not null && eventMap.TryGetValue(item.EventIdentity, out var value) ? value : null;
+            => identityContext.FindRenderEvent(snapshot, item.EventIdentity);
 
         bool ContainsAny(string text, params string[] markers)
             => markers.Any(x => text.Contains(x, StringComparison.OrdinalIgnoreCase));
@@ -234,10 +242,14 @@ internal static partial class AIrhythmRecommendationEngine
                 1.0d);
         }
 
+        var semanticKeys = new Dictionary<AIrhythmRecommendation, string>(ReferenceEqualityComparer.Instance);
         string SemanticCacheKey(AIrhythmRecommendation item)
-            => item.EventIdentity is not null
+        {
+            if (semanticKeys.TryGetValue(item, out var key)) return key;
+            return semanticKeys[item] = item.EventIdentity is not null
                 ? $"{item.EventIdentity.NetworkId}:{item.EventIdentity.TransportStreamId}:{item.EventIdentity.ServiceId}:{item.EventIdentity.EventNumber}:{item.EventIdentity.Start.UtcDateTime.Ticks}"
                 : $"{item.SeriesKey}|{item.ServiceName}|{item.Start.UtcDateTime.Ticks}|{item.Title}";
+        }
 
         // The same canonical genre is shared by novelty, semantic distance and diagnostics.
         // A reference-keyed render cache avoids creating an additional semantic key on each greedy round.
@@ -283,18 +295,18 @@ internal static partial class AIrhythmRecommendationEngine
 
             if (a.Terms.Count > 0 && b.Terms.Count > 0)
             {
-                var intersection = a.Terms.Count <= b.Terms.Count
-                    ? a.Terms.Count(b.Terms.Contains)
-                    : b.Terms.Count(a.Terms.Contains);
+                var smaller = a.Terms.Count <= b.Terms.Count ? a.Terms : b.Terms;
+                var larger = ReferenceEquals(smaller, a.Terms) ? b.Terms : a.Terms;
+                var intersection = 0;
+                foreach (var term in smaller)
+                    if (larger.Contains(term)) intersection++;
                 var union = a.Terms.Count + b.Terms.Count - intersection;
                 if (union > 0) similarity += 0.30d * ((double)intersection / union);
             }
             return Math.Clamp(similarity, 0.0d, 1.0d);
         }
 
-        bool SameEvent(AIrhythmRecommendation left, AIrhythmRecommendation right)
-            => left.EventIdentity is not null && right.EventIdentity is not null && left.EventIdentity.Equals(right.EventIdentity);
-
+        var selectedEvents = new HashSet<AIrhythmEventIdentity>();
         var pageLearnedSelections = new List<AIrhythmRecommendation>(24);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var setSelectionDiagnostics = new List<(string Shelf, AIrhythmRecommendation Item, double BaseUtility, double ShelfSimilarity, double PageSimilarity, double MarginalUtility)>();
@@ -337,7 +349,7 @@ internal static partial class AIrhythmRecommendationEngine
             while (selected.Count < count && remaining.Count > 0)
             {
                 var ranked = remaining
-                    .Where(candidate => !pageLearnedSelections.Any(existing => SameEvent(existing, candidate)))
+                    .Where(candidate => candidate.EventIdentity is null || !selectedEvents.Contains(candidate.EventIdentity))
                     .Select(candidate =>
                     {
                         var baseUtility = baseUtilities[candidate];
@@ -356,9 +368,12 @@ internal static partial class AIrhythmRecommendationEngine
                 if (ranked is null) break;
                 selected.Add(ranked.Candidate);
                 pageLearnedSelections.Add(ranked.Candidate);
+                if (ranked.Candidate.EventIdentity is { } selectedIdentity)
+                    selectedEvents.Add(selectedIdentity);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 setSelectionDiagnostics.Add((shelf, ranked.Candidate, ranked.BaseUtility, ranked.ShelfSimilarity, ranked.PageSimilarity, ranked.Marginal));
 #endif
+                if (selected.Count == count) break;
                 remaining.Remove(ranked.Candidate);
                 // 処理条件 — The selected card joins both the shelf and the page. Update each remaining candidate's running
                 // maximum once. Math.Max preserves the exact greedy similarity objective and original tie-break
@@ -518,14 +533,34 @@ internal static partial class AIrhythmRecommendationEngine
 #endif
         string Shelf(string css, string icon, string title, string subtitle, IReadOnlyList<AIrhythmRecommendation> items, bool showScore = false, bool recovery = false)
         {
+            var anchor = recovery ? " id='recoveryShelf'" : string.Empty;
             if (items.Count == 0)
-                return $"<section class='discovery-shelf discovery-shelf-empty {css}'><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='shelf-empty'>現在候補はありません</div></section>";
-            var cards = string.Join(string.Empty, items.Select((x, index) =>
+                return $"<section class='discovery-shelf discovery-shelf-empty {css}'{anchor}><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='shelf-empty'>現在候補はありません</div></section>";
+            var offset = 0;
+            var paging = string.Empty;
+            IEnumerable<AIrhythmRecommendation> visible = items;
+            if (recovery)
+            {
+                context.RequestQuery.TryGetValue("recoveryPage", out var requestedPage);
+                var page = RecoveryPageBounds(items.Count, requestedPage);
+                offset = page.Offset;
+                visible = items.Skip(page.Offset).Take(page.Count);
+                if (page.PageCount > 1)
+                {
+                    var search = context.RequestQuery.TryGetValue("rhythm", out var rhythm)
+                        && !string.IsNullOrWhiteSpace(rhythm) ? "&amp;rhythm=" + Uri.EscapeDataString(rhythm) : string.Empty;
+                    string PageLink(int target, string label, bool enabled) => enabled
+                        ? $"<a class='recovery-page-link' href='/plugin/{AIrhythmIdentity.Route}?recoveryPage={target}{search}#recoveryShelf'>{label}</a>"
+                        : $"<span class='recovery-page-link recovery-page-disabled' aria-disabled='true'>{label}</span>";
+                    paging = $"<nav class='recovery-pages' aria-label='取り直し候補のページ切替'>{PageLink(page.Page - 1, "前へ", page.Page > 1)}<span>全{items.Count}件　{page.Page} / {page.PageCount}ページ</span>{PageLink(page.Page + 1, "次へ", page.Page < page.PageCount)}</nav>";
+                }
+            }
+            var cards = string.Join(string.Empty, visible.Select((x, index) =>
             {
                 var scoreHtml = showScore ? $"<b>{x.Score}</b>" : string.Empty;
-                return $"<article class='spark-card'><div class='spark-rank'>{index + 1}</div><div class='spark-body'>{ProgramTitleElement("strong", x.Title)}<span>{AIrhythmHtml.Encode(x.ServiceName)}・{x.Start:MM/dd HH:mm}</span><p>{AIrhythmHtml.Encode(x.Reasons.Count > 0 ? string.Join("・", x.Reasons.Take(2)) : "あなたの傾向から発見")}</p>{ReserveButton(context, x, snapshot, true, recovery)}</div>{scoreHtml}</article>";
+                return $"<article class='spark-card'><div class='spark-rank'>{offset + index + 1}</div><div class='spark-body'>{ProgramTitleElement("strong", x.Title)}<span>{AIrhythmHtml.Encode(x.ServiceName)}・{x.Start:MM/dd HH:mm}</span><p>{AIrhythmHtml.Encode(x.Reasons.Count > 0 ? string.Join("・", x.Reasons.Take(2)) : "あなたの傾向から発見")}</p>{ReserveButton(context, x, snapshot, true, recovery)}</div>{scoreHtml}</article>";
             }));
-            return $"<section class='discovery-shelf {css}'><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='spark-grid'>{cards}</div></section>";
+            return $"<section class='discovery-shelf {css}'{anchor}><div class='shelf-title'><span class='shelf-accent' aria-hidden='true'></span><div><h3>{AIrhythmHtml.Encode(title)}</h3><p>{AIrhythmHtml.Encode(subtitle)}</p></div></div><div class='spark-grid'>{cards}</div>{paging}</section>";
         }
 
         var active = snapshot.Advanced.ActiveRecordings
@@ -535,24 +570,8 @@ internal static partial class AIrhythmRecommendationEngine
         // 録画実績・復旧 — This shelf is a factual repair offer, not a preference score or a fuzzy Work search.
         // Every route shares the same strict broadcast identity. An unnumbered work is service- and
         // duration-bound; learning or a fuzzy title match never substitutes for recovery evidence.
-        static int RecordingDurationSeconds(TvAirRecordingHistoryDto row)
-        {
-            var start = row.ScheduledStartTime == default ? row.Start : row.ScheduledStartTime;
-            var duration = (row.End - start).TotalSeconds;
-            return duration > 0 && duration <= int.MaxValue ? (int)Math.Round(duration) : 0;
-        }
-        var cleanReplacements = new Dictionary<AIrhythmRecoveryBroadcastIdentity, DateTimeOffset>();
-        foreach (var cleanRecording in snapshot.RecoveryCleanHistory ?? Array.Empty<TvAirRecordingHistoryDto>())
-        {
-            if (!AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(cleanRecording)
-                || !TryCanonicalRecoveryBroadcastIdentity(cleanRecording.ProgramTitle, cleanRecording.Genre,
-                    ServiceIdentityOf(cleanRecording), identityContext, out var identity,
-                    RecordingDurationSeconds(cleanRecording)))
-                continue;
-            var started = cleanRecording.ScheduledStartTime == default ? cleanRecording.Start : cleanRecording.ScheduledStartTime;
-            if (!cleanReplacements.TryGetValue(identity, out var latest) || latest < started)
-                cleanReplacements[identity] = started;
-        }
+        var recoveryResolution = new RecoveryResolutionIndex(
+            snapshot.RecoveryCleanHistory ?? Array.Empty<TvAirRecordingHistoryDto>(), identityContext);
 
         var unresolvedIssues = new Dictionary<AIrhythmRecoveryBroadcastIdentity,
             (TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart, bool Failure, long Severity)>();
@@ -566,9 +585,7 @@ internal static partial class AIrhythmRecommendationEngine
         {
             if (!AIrhythmRecoveryEvidencePolicy.IsDefective(source)) continue;
             var failed = AIrhythmRecoveryEvidencePolicy.IsFailure(source);
-            if (!TryCanonicalRecoveryBroadcastIdentity(source.ProgramTitle, source.Genre,
-                    ServiceIdentityOf(source), identityContext, out var identity,
-                    RecordingDurationSeconds(source)))
+            if (!recoveryResolution.TryIdentity(source, out var identity))
             {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 rejectedIdentity++;
@@ -576,8 +593,7 @@ internal static partial class AIrhythmRecommendationEngine
                 continue;
             }
             var started = source.ScheduledStartTime == default ? source.Start : source.ScheduledStartTime;
-            if (cleanReplacements.TryGetValue(identity, out var latest)
-                && !AIrhythmRecoveryEvidencePolicy.StillUnresolved(started, latest))
+            if (recoveryResolution.IsResolved(identity))
             {
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 alreadyReplaced++;
@@ -594,18 +610,16 @@ internal static partial class AIrhythmRecommendationEngine
         // Match factual recovery against *all* future EPG occurrences. Recommendation scoring,
         // user exclusions, candidate de-duplication and positive-learning origin are not
         // allowed to remove the one future episode which is actually repairable.
-        var scoredByEvent = allRecommendations.Where(x => x.EventIdentity is not null)
-            .GroupBy(x => x.EventIdentity!)
-            .ToDictionary(g => g.Key, g => g.First());
+        var scoredByEvent = new Dictionary<AIrhythmEventIdentity, AIrhythmRecommendation>();
+        foreach (var recommendation in allRecommendations)
+            if (recommendation.EventIdentity is { } scoredIdentity)
+                scoredByEvent.TryAdd(scoredIdentity, recommendation);
         var candidateMatches = new Dictionary<AIrhythmRecoveryBroadcastIdentity,
             (AIrhythmRecommendation Item, TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart,
                 bool Failure, long Severity)>();
         foreach (var eventRow in snapshot.Events)
         {
-            if (!TryCanonicalRecoveryBroadcastIdentity(eventRow.Title, eventRow.Genre,
-                    ServiceIdentityOf(eventRow), identityContext, out var identity,
-                    eventRow.DurationSeconds > 0 ? eventRow.DurationSeconds :
-                        (int)(eventRow.End - eventRow.Start).TotalSeconds)
+            if (!recoveryResolution.TryEventIdentity(eventRow, out var identity)
                 || !unresolvedIssues.TryGetValue(identity, out var issue)
                 || !AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart,
                     eventRow.Start, now))
@@ -618,8 +632,7 @@ internal static partial class AIrhythmRecommendationEngine
                     identity.Work, eventIdentity);
             var match = (Item: item, Source: issue.Source, BroadcastStart: issue.BroadcastStart,
                 Failure: issue.Failure, Severity: issue.Severity);
-            // One earliest re-airing per unresolved episode; do not let six slots fill with
-            // repeats of the same episode while unrelated failed episodes are hidden.
+            // One earliest re-airing per unresolved content identity; all distinct candidates remain reachable.
             if (!candidateMatches.TryGetValue(identity, out var previous)
                 || item.Start < previous.Item.Start)
                 candidateMatches[identity] = match;
@@ -628,7 +641,8 @@ internal static partial class AIrhythmRecommendationEngine
             .OrderByDescending(x => x.Failure)
             .ThenByDescending(x => x.Severity)
             .ThenBy(x => x.Item.Start)
-            .Take(6)
+            .ThenBy(x => x.Item.ServiceName, StringComparer.Ordinal)
+            .ThenBy(x => x.Item.Title, StringComparer.Ordinal)
             .ToArray();
         var recovery = selectedRecovery
             .Select(x => x.Item with { Reasons = x.Failure
@@ -636,11 +650,13 @@ internal static partial class AIrhythmRecommendationEngine
                 : new[] { "録画品質に問題があった番組", "同じ内容を取り直せる候補" } })
             .ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        context.RequestQuery.TryGetValue("recoveryPage", out var diagnosticPageRequest);
+        var diagnosticPage = RecoveryPageBounds(recovery.Length, diagnosticPageRequest);
         AIrhythmDataState.WriteDeveloperLog(
             $"RECOVERY_SHELF_VERIFICATION history={snapshot.RecoveryHistory.Count} unresolved={unresolvedIssues.Count}"
-            + $" identityDeferred={rejectedIdentity} cleanReplacement={alreadyReplaced} candidateMatches={candidateMatches.Count} selected={recovery.Length}"
-            + " policy=canonical_episode_exact_film_or_service_duration_bound_standalone later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
-        foreach (var row in selectedRecovery)
+            + $" identityDeferred={rejectedIdentity} cleanReplacement={alreadyReplaced} candidateMatches={candidateMatches.Count} selected={recovery.Length} visible={diagnosticPage.Count} page={diagnosticPage.Page}/{diagnosticPage.PageCount}"
+            + " policy=canonical_episode_exact_film_or_service_duration_bound_standalone any_verified_clean_resolves later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
+        foreach (var row in selectedRecovery.Skip(diagnosticPage.Offset).Take(diagnosticPage.Count))
             AIrhythmDataState.WriteDeveloperLog(
                 $"RECOVERY_SHELF_MATCH sourceStation={row.Source.ServiceName} sourceProgramme={row.Source.ProgramTitle}"
                 + $" sourceStart={row.BroadcastStart:yyyy-MM-dd HH:mm} candidateStation={row.Item.ServiceName}"

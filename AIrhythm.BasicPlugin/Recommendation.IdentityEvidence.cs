@@ -1313,6 +1313,15 @@ internal static partial class AIrhythmRecommendationEngine
         return true;
     }
 
+    private static readonly AIrhythmTitleTransformCache<(string Title, string Culture), bool> RecoverySyntaxCache = new();
+
+    private static bool ContainsRecoverySyntax(string title)
+    {
+        return AIrhythmDataState.HasContractedRecoveryEpisodeGroup(title)
+            || AIrhythmDataState.HasRecoveryEpisodeSyntax(title)
+            || AIrhythmDataState.TryRecoveryMultiEpisodeRange(title, out _, out _, out _);
+    }
+
     internal static bool TryCanonicalRecoveryBroadcastIdentity(
         string? title, string? rawGenre, AIrhythmServiceIdentity service,
         AIrhythmEvidenceIdentityContext context, out AIrhythmRecoveryBroadcastIdentity identity,
@@ -1326,9 +1335,8 @@ internal static partial class AIrhythmRecommendationEngine
 
         // One shared gate prevents multi-episode listings from turning into a film or standalone
         // replay by falling through when an exact single episode cannot be established.
-        var hasEpisodeSyntax = AIrhythmDataState.HasContractedRecoveryEpisodeGroup(title)
-            || AIrhythmDataState.HasRecoveryEpisodeSyntax(title)
-            || AIrhythmDataState.TryRecoveryMultiEpisodeRange(title, out _, out _, out _);
+        var hasEpisodeSyntax = RecoverySyntaxCache.GetOrAdd((title, CultureInfo.CurrentCulture.Name), title.Length,
+            static input => ContainsRecoverySyntax(input.Title));
         if (isFilm)
         {
             if (hasEpisodeSyntax) return false;
@@ -1342,8 +1350,10 @@ internal static partial class AIrhythmRecommendationEngine
 
         if (hasEpisodeSyntax)
         {
+            // Recovery is a persistent content guarantee. Do not let a changing preference alias
+            // retroactively merge distinct episodes or reopen a previously verified recording.
             if (!AIrhythmDataState.TryRecoveryEpisodeKey(title, out var episodeKey)
-                || !TryBuildLocalEpisodeIdentityForContinuityCached(title, service, context, out var episodeIdentity))
+                || !TryBuildLocalEpisodeIdentity(title, service, null, null, out var episodeIdentity))
                 return false;
             var hash = episodeKey.LastIndexOf('#');
             if (hash < 0 || !int.TryParse(episodeKey.AsSpan(hash + 1), NumberStyles.None,
@@ -1372,6 +1382,62 @@ internal static partial class AIrhythmRecommendationEngine
         identity = new AIrhythmRecoveryBroadcastIdentity(string.Empty, "standalone", 0, fullKey, 0,
             $"{service.NetworkId}:{service.TransportStreamId}:{service.ServiceId}", bucket);
         return true;
+    }
+
+    internal sealed class RecoveryResolutionIndex
+    {
+        private readonly AIrhythmEvidenceIdentityContext _context;
+        private readonly HashSet<AIrhythmRecoveryBroadcastIdentity> _verifiedClean = new();
+        private readonly Dictionary<(string Title, string Genre, AIrhythmServiceIdentity Service, int DurationBucket),
+            AIrhythmRecoveryBroadcastIdentity?> _identities = new();
+
+        internal RecoveryResolutionIndex(IEnumerable<TvAirRecordingHistoryDto> cleanHistory,
+            AIrhythmEvidenceIdentityContext? context = null)
+        {
+            _context = context ?? new AIrhythmEvidenceIdentityContext(
+                new Dictionary<string, int[]>(), new Dictionary<string, int[]>(),
+                new Dictionary<AIrhythmLocalWorkAliasKey, string>(),
+                new Dictionary<string, string>(), new Dictionary<string, AIrhythmNormalizationPromotionEntry>());
+            foreach (var cleanRecording in cleanHistory)
+                if (AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(cleanRecording)
+                    && TryIdentity(cleanRecording, out var identity))
+                    _verifiedClean.Add(identity);
+        }
+
+        internal bool TryIdentity(TvAirRecordingHistoryDto recording, out AIrhythmRecoveryBroadcastIdentity identity)
+        {
+            var start = recording.ScheduledStartTime == default ? recording.Start : recording.ScheduledStartTime;
+            var seconds = (recording.End - start).TotalSeconds;
+            var duration = seconds > 0 && seconds <= int.MaxValue ? (int)Math.Round(seconds) : 0;
+            return TryIdentity(recording.ProgramTitle, recording.Genre, ServiceIdentityOf(recording), duration, out identity);
+        }
+
+        internal bool TryEventIdentity(TvAirProgramEventDto programme, out AIrhythmRecoveryBroadcastIdentity identity)
+            => TryIdentity(programme.Title, programme.Genre, ServiceIdentityOf(programme),
+                programme.DurationSeconds > 0 ? programme.DurationSeconds : (int)(programme.End - programme.Start).TotalSeconds,
+                out identity);
+
+        // Reuse positive and negative results only within this factual projection. Duration uses
+        // exactly the same five-minute identity bucket as the canonical standalone policy.
+        private bool TryIdentity(string? title, string? genre, AIrhythmServiceIdentity service, int duration,
+            out AIrhythmRecoveryBroadcastIdentity identity)
+        {
+            var key = (title ?? string.Empty, genre ?? string.Empty, service, RecoveryDurationBucket(duration));
+            if (!_identities.TryGetValue(key, out var cached))
+            {
+                cached = TryCanonicalRecoveryBroadcastIdentity(title, genre, service, _context, out var resolved, duration)
+                    ? resolved : null;
+                _identities.Add(key, cached);
+            }
+            identity = cached.GetValueOrDefault();
+            return cached.HasValue;
+        }
+
+        internal bool IsResolved(AIrhythmRecoveryBroadcastIdentity identity) => _verifiedClean.Contains(identity);
+
+        internal bool NeedsRecovery(TvAirRecordingHistoryDto recording)
+            => AIrhythmRecoveryEvidencePolicy.IsDefective(recording)
+                && (!TryIdentity(recording, out var identity) || !IsResolved(identity));
     }
 
     private static bool TryGetAliasCorroboratedRepeatedEpisodeNumber(
@@ -2613,10 +2679,11 @@ internal static partial class AIrhythmRecommendationEngine
             continuityEvaluation.SourceKind);
     }
 
-    internal static void InvalidateScoreResultCache()
+    internal static void InvalidateScoreResultCache(bool keepTermMatches = false)
     {
         lock (ScoreResultCacheGate)
         {
+            if (!keepTermMatches) PreviousTermMatches = null;
             CachedScoreSnapshot = null;
             CachedScoreExternalEvidenceGeneration = -1;
             CachedScoreIdentityFingerprint = string.Empty;

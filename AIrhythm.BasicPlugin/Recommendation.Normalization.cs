@@ -216,9 +216,21 @@ internal static partial class AIrhythmRecommendationEngine
         AIrhythmDataState.WriteDeveloperLog(
             $"DISCOVERY_ADMISSION_GENRE_AUDIT scored={recommendationEligible.Length} admitted={recommendationDiscoveryPool.Length} admittedGenres=[{Distribution(recommendationDiscoveryPool)}] allScoredGenres=[{Distribution(recommendationEligible)}] meanRelevance={recommendationDiscoveryPool.Select(x => x.EvidenceRelevance).DefaultIfEmpty(0.0d).Average():0.000} provenance=canonical_scored_genre decision=continuous_independent_behavior_evidence scoreMutation=inside_common_scoring preferenceMutation=False");
 #endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var cardsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var cards = string.Join(string.Empty, recommendations.Select(item => RenderCard(context, item, snapshot)));
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var chartsStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var charts = BuildCharts(snapshot, identityContext);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var discoveryStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var discovery = BuildDiscovery(context, snapshot, recommendationEligible, recommendationDiscoveryPool, identityContext, interestSignals);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var searchStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var search = BuildRhythmSearch(context, snapshot, allRecommendations, rawRhythmQuery, identityContext, interestSignals);
         var message = recommendations.Length > 0
             ? "<div id=\"message\" class=\"message\" hidden></div>"
@@ -235,7 +247,8 @@ internal static partial class AIrhythmRecommendationEngine
 #endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var renderFinished = System.Diagnostics.Stopwatch.GetTimestamp();
-        AIrhythmDataState.WriteDeveloperLog($"RENDER_PHASE_TIMING learnerMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, learnerFinished).TotalMilliseconds:0} identityMs={System.Diagnostics.Stopwatch.GetElapsedTime(learnerFinished, identityFinished).TotalMilliseconds:0} scoreMs={System.Diagnostics.Stopwatch.GetElapsedTime(identityFinished, scoreFinished).TotalMilliseconds:0} presentationMs={System.Diagnostics.Stopwatch.GetElapsedTime(scoreFinished, renderFinished).TotalMilliseconds:0} totalMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, renderFinished).TotalMilliseconds:0} scope=server_build");
+        AIrhythmDataState.WriteDeveloperLog($"PRESENTATION_PHASE_TIMING selectionMs={System.Diagnostics.Stopwatch.GetElapsedTime(scoreFinished, cardsStarted).TotalMilliseconds:0} cardsMs={System.Diagnostics.Stopwatch.GetElapsedTime(cardsStarted, chartsStarted).TotalMilliseconds:0} chartsMs={System.Diagnostics.Stopwatch.GetElapsedTime(chartsStarted, discoveryStarted).TotalMilliseconds:0} discoveryMs={System.Diagnostics.Stopwatch.GetElapsedTime(discoveryStarted, searchStarted).TotalMilliseconds:0} searchMs={System.Diagnostics.Stopwatch.GetElapsedTime(searchStarted, renderFinished).TotalMilliseconds:0}");
+        AIrhythmDataState.WriteDeveloperLog($"RENDER_PHASE_TIMING learnerMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, learnerFinished).TotalMilliseconds:0} identityMs={System.Diagnostics.Stopwatch.GetElapsedTime(learnerFinished, identityFinished).TotalMilliseconds:0} scoreMs={System.Diagnostics.Stopwatch.GetElapsedTime(identityFinished, scoreFinished).TotalMilliseconds:0} presentationMs={System.Diagnostics.Stopwatch.GetElapsedTime(scoreFinished, renderFinished).TotalMilliseconds:0} totalMs={System.Diagnostics.Stopwatch.GetElapsedTime(renderStarted, renderFinished).TotalMilliseconds:0} scope=server_build scoreCache={identityContext.ScoreReuseDetail}");
 #endif
         return new(cards, charts, discovery, search, message, status);
     }
@@ -461,6 +474,9 @@ internal static partial class AIrhythmRecommendationEngine
 
     private static NormalizationLearnerShadowModel RunNormalizationLearnerShadow(AIrhythmRuntimeSnapshot snapshot)
     {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var titlesTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var currentSource = snapshot.Events
             .Select(x => x.Title ?? string.Empty)
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -487,29 +503,48 @@ internal static partial class AIrhythmRecommendationEngine
                 ;
         }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var structureTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var structural = GetNormalizationStructuralCandidates(source);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var prefixRows = structural.Prefix;
         var coreRows = structural.Recurring;
         var numericStableRows = structural.Numeric;
 #endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var assessmentTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var assessedRows = GetOrAssessNormalizationLearnerRows(structural, observationDays);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var externalTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var externalStructuralHistory = AIrhythmDataState.GetNormalizationLearnerExternalStructuralSupport(
             assessedRows.Select(x => (HypothesisKey: $"{x.Kind}:{x.LearnedWork}", LearnedWork: x.LearnedWork)));
         var externallyAssessedRows = ApplyNormalizationLearnerExternalStructuralSupport(assessedRows, externalStructuralHistory);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var longTermTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var longTermHistory = AIrhythmDataState.ObserveNormalizationLearnerLongTermFeatures(
             externallyAssessedRows.Select(x => new NormalizationLearnerLongTermSignal(
                 $"{x.Kind}:{x.LearnedWork}", x.Kind.ToString(), x.LearnedWork, x.Confidence, x.RoleFitness,
                 x.PopulationQuality, x.CollisionRate, x.BoundaryIntrusionScore, x.RelationToCurrent, x.QualityIssue,
                 x.ExternalStructuralSupport, x.ExternalProviderReliability, x.ExternalProviderCount, x.ExternalEvidenceCount)));
         var longTermRows = ApplyNormalizationLearnerLongTermHistory(externallyAssessedRows, longTermHistory);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var hypothesesTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var hypothesisHistory = AIrhythmDataState.ObserveNormalizationLearnerHypotheses(
             longTermRows.Select(x => new NormalizationLearnerHypothesisSignal(
                 $"{x.Kind}:{x.LearnedWork}", x.Kind.ToString(), x.LearnedWork, x.Decision,
                 x.Confidence, x.RoleFitness, x.RelationToCurrent, x.DistinctCanonicalWorks)));
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var finishTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
         var rows = ApplyNormalizationLearnerHypothesisHistory(longTermRows, hypothesisHistory);
 
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        AIrhythmDataState.WriteDeveloperLog($"LEARNER_PHASE_TIMING titlesMs={System.Diagnostics.Stopwatch.GetElapsedTime(titlesTick, structureTick).TotalMilliseconds:0} structureMs={System.Diagnostics.Stopwatch.GetElapsedTime(structureTick, assessmentTick).TotalMilliseconds:0} assessmentMs={System.Diagnostics.Stopwatch.GetElapsedTime(assessmentTick, externalTick).TotalMilliseconds:0} externalMs={System.Diagnostics.Stopwatch.GetElapsedTime(externalTick, longTermTick).TotalMilliseconds:0} longTermMs={System.Diagnostics.Stopwatch.GetElapsedTime(longTermTick, hypothesesTick).TotalMilliseconds:0} hypothesesMs={System.Diagnostics.Stopwatch.GetElapsedTime(hypothesesTick, finishTick).TotalMilliseconds:0}");
         var selected = rows
             .OrderByDescending(x => string.Equals(x.Decision, "validated", StringComparison.Ordinal))
             .ThenByDescending(x => x.Confidence)

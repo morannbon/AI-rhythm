@@ -383,9 +383,8 @@ internal static partial class AIrhythmDataState
         // preference-learning eligibility. A write failure retains the journal dirty month for retry.
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         if (AIrhythmRecoveryEvidencePolicy.IsDefective(matched))
-            WriteDeveloperLog($"RECOVERY_FINALIZED_INTAKE station={matched.ServiceName} programme={matched.ProgramTitle} scheduled={matched.ScheduledStartTime:yyyy-MM-dd HH:mm} result=DEFECTIVE action=journal_merge_pending_verification");
+            WriteDeveloperLog($"RECOVERY_FINALIZED_INTAKE station={matched.ServiceName} programme={matched.ProgramTitle} scheduled={matched.ScheduledStartTime:yyyy-MM-dd HH:mm} result=DEFECTIVE action=common_recovery_policy");
 #endif
-        MergeRecoveryAttempts(context, new[] { matched }, Array.Empty<TvAirRecordingHistoryDto>());
         if (matched.ResultFinalized)
         {
             TvAirReservationDto? origin = null;
@@ -408,6 +407,7 @@ internal static partial class AIrhythmDataState
             _ = MergeFinalizedRecordingFacts(context, new[] { matched }, verifiedOrigin);
 #endif
             ReconcileRecordingOrigins(context, verifiedOrigin);
+            MergeRecoveryAttempts(context, new[] { matched });
             if (origin is not null && !AIrhythmPreferenceOriginPolicy.AllowsReservation(origin))
                 return;
         }
@@ -665,13 +665,22 @@ internal static partial class AIrhythmDataState
                 channelRaw = data.Channels.Count;
 #endif
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var historyPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 var hostRecordingHistory = ReadCanonicalRecordingHistory(context, data.RecordingHistory, out var recordingHistorySource);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var originsPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 var originRecords = ReadReservationOrigins(context, data.Reservations);
                 // Current Host reservation projection; terminal origins are used only for recording provenance.
                 reservationRecords = data.Reservations
                     .Where(x => x.NetworkId > 0 && x.TransportStreamId > 0 && x.ServiceId > 0 && x.EventNumber > 0)
                     .OrderBy(x => x.Start)
                     .ToArray();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var factsPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 var recordingFactHistory = GetRecordingFactHistory(context, hostRecordingHistory, originRecords, out var seededRecordingFacts);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var admittedHostHistory = SelectAdmittedHostHistory(hostRecordingHistory, originRecords);
@@ -680,6 +689,9 @@ internal static partial class AIrhythmDataState
                 historyRaw = recordingFactHistory.Count;
 #endif
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var projectionPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 events = data.ProgramEvents
                     .Where(x => !string.IsNullOrWhiteSpace(x.Title) && x.End > now && x.Start < now.AddDays(14))
                     .OrderBy(x => x.Start)
@@ -690,6 +702,9 @@ internal static partial class AIrhythmDataState
                 // 録画実績・復旧 — A completed recording and its quality observations must remain available after the Host
                 // history window moves on. Failed Host rows participate in recovery facts, not positive preference
                 // learning. This projection alone does not authorize episode-exact re-recording.
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var recoveryPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 var allRecordingFacts = GetAllFactualRecordingHistory(context);
                 var recoveryResetCutoff = GetDataResetCutoff(context);
                 // Host history can survive a user-requested data reset; prevent resurrection
@@ -697,14 +712,11 @@ internal static partial class AIrhythmDataState
                 var eligibleHostRecovery = hostRecordingHistory
                     .Where(x => recoveryResetCutoff is null
                         || (x.ActualStart ?? x.Start) >= recoveryResetCutoff.Value).ToArray();
-                recoveryClean = allRecordingFacts.Concat(eligibleHostRecovery)
-                    .Where(AIrhythmRecoveryEvidencePolicy.IsVerifiedClean)
-                    .GroupBy(UsageRecordingIdentity, StringComparer.OrdinalIgnoreCase)
-                    .Select(g => g.First()).ToArray();
+                recoveryClean = VerifiedRecoveryCleanHistory(allRecordingFacts, eligibleHostRecovery, recoveryResetCutoff);
                 MergeRecoveryAttempts(context, eligibleHostRecovery, allRecordingFacts);
                 // All three sources are factual; preference admission never filters recovery.
                 // Persistent failed attempts survive expiry of the Host's history window.
-                recoveryHistory = GetPersistedRecoveryHistory(context, events)
+                var factualRecoveryHistory = GetPersistedRecoveryHistory(context, events)
                     .Concat(allRecordingFacts.Where(AIrhythmRecoveryEvidencePolicy.IsDefective))
                     .Concat(eligibleHostRecovery.Where(AIrhythmRecoveryEvidencePolicy.IsDefective))
                     .Where(x => (x.ActualStart ?? x.Start) <= now)
@@ -714,7 +726,10 @@ internal static partial class AIrhythmDataState
                         .ThenByDescending(x => AIrhythmRecoveryEvidencePolicy.HasVerifiedCompleteQuality(x)).First())
                     .OrderByDescending(x => x.ActualStart ?? x.Start)
                     .ToArray();
+                var recoveryResolution = new AIrhythmRecommendationEngine.RecoveryResolutionIndex(recoveryClean);
+                recoveryHistory = factualRecoveryHistory.Where(recoveryResolution.NeedsRecovery).ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var auditPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
                 AuditRecoveryEpgCandidates(context, events,
                     recoveryHistory.Select(UsageRecordingIdentity).ToHashSet(StringComparer.OrdinalIgnoreCase));
 #endif
@@ -726,7 +741,7 @@ internal static partial class AIrhythmDataState
                 if (reservationEvidenceVerified)
                 {
                     ReconcileAdmittedReservationUsage(context, data.Reservations, recordingFactHistory);
-                    PruneUnbackedRecoveryOrigins(context, data.Reservations, allRecordingFacts.Concat(eligibleHostRecovery).Concat(recoveryHistory), now);
+                    PruneUnbackedRecoveryOrigins(context, data.Reservations, allRecordingFacts.Concat(eligibleHostRecovery).Concat(factualRecoveryHistory), now);
                 }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 ReportRecordingQualityPersistence(recordingFactHistory, admittedHostHistory, recoveryHistory);
@@ -746,16 +761,26 @@ internal static partial class AIrhythmDataState
                     .OrderBy(x => x.DisplayOrder)
                     .ThenBy(x => x.ServiceName, StringComparer.Ordinal)
                     .ToArray();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var endPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+                WriteDeveloperLog($"SNAPSHOT_POST_OPEN_TIMING historyMs={System.Diagnostics.Stopwatch.GetElapsedTime(historyPhaseTick, originsPhaseTick).TotalMilliseconds:0} originsMs={System.Diagnostics.Stopwatch.GetElapsedTime(originsPhaseTick, factsPhaseTick).TotalMilliseconds:0} factsMs={System.Diagnostics.Stopwatch.GetElapsedTime(factsPhaseTick, projectionPhaseTick).TotalMilliseconds:0} projectionMs={System.Diagnostics.Stopwatch.GetElapsedTime(projectionPhaseTick, recoveryPhaseTick).TotalMilliseconds:0} recoveryMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryPhaseTick, auditPhaseTick).TotalMilliseconds:0} auditMs={System.Diagnostics.Stopwatch.GetElapsedTime(auditPhaseTick, endPhaseTick).TotalMilliseconds:0}");
+#endif
                 tuners = data.Tuners;
             }
 
             try
             {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var ruleReadTick = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 keywordRules = context.Rules.ListKeywordRules(new TvAirRuleQueryDto { Enabled = true, Limit = 10000 })
                     .Where(x => x.Enabled && !string.IsNullOrWhiteSpace(x.Pattern))
                     .OrderBy(x => x.SortOrder)
                     .ThenBy(x => x.RuleId)
                     .ToArray();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                WriteDeveloperLog($"SNAPSHOT_RULE_TIMING elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(ruleReadTick).TotalMilliseconds:0}");
+#endif
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             catch (Exception ex)
@@ -913,20 +938,24 @@ internal static partial class AIrhythmDataState
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var snapshotOpenStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-        TvAirOperationResult<TvAirSnapshotDescriptor>? opened = null;
-        for (var attempt = 0; attempt < 2; attempt++)
+        TvAirOperationResult<TvAirSnapshotDescriptor> OpenMeasured(TvAirSnapshotOpenRequest capture)
         {
-            opened = context.Data.OpenSnapshot(request);
-            if (opened.Succeeded && (opened.Value?.NotModified == true || opened.Value?.SnapshotId is not null))
-                break;
-            if (opened.Error?.Code != TvAirErrorCode.RevisionConflict)
-                break;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+            var result = context.Data.OpenSnapshot(capture);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            WriteDeveloperLog($"HOST_SNAPSHOT_CALL conditional={capture.KnownRevision is not null} elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds:0} success={result.Succeeded} error={result.Error?.Code}");
+#endif
+            return result;
         }
 
+        // ReadRuntimeSnapshot owns the bounded retry budget, including conflicts during paging.
+        var opened = OpenMeasured(request);
         // A Host that does not accept the conditional request still supports the ordinary capture path.
         if (previous is not null && opened is { Succeeded: false }
             && opened.Error?.Code != TvAirErrorCode.RevisionConflict)
-            opened = context.Data.OpenSnapshot(request with { KnownRevision = null });
+            opened = OpenMeasured(request with { KnownRevision = null });
 
         if (opened is { Succeeded: true, Value: { NotModified: true } unchanged })
         {
@@ -941,8 +970,10 @@ internal static partial class AIrhythmDataState
                 return SnapshotReadResult.Ok(previous.Data);
             }
             // No verified matching metadata: request an unconditional snapshot instead of guessing.
-            opened = context.Data.OpenSnapshot(request with { KnownRevision = null });
+            opened = OpenMeasured(request with { KnownRevision = null });
         }
+        if (opened is { Succeeded: false } && opened.Error?.Code == TvAirErrorCode.RevisionConflict)
+            return SnapshotReadResult.Fail(new InvalidOperationException("Snapshot revision conflict: " + opened.Error?.Message));
         if (opened is null || !opened.Succeeded || opened.Value is not { NotModified: false } descriptor
             || string.IsNullOrWhiteSpace(descriptor.SnapshotId))
             return SnapshotReadResult.Fail(new InvalidOperationException(opened?.Error?.Message ?? "Snapshot could not be opened."));

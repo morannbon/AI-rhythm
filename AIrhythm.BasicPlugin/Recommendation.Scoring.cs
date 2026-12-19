@@ -23,9 +23,16 @@ internal static partial class AIrhythmRecommendationEngine
                 AIrhythmDataState.WriteDeveloperLog(
                     $"SCORE_RESULT_CACHE result=HIT scored={CachedScoreRecommendations.Length} externalEvidenceGeneration={externalEvidenceGeneration} scope=runtime_snapshot_exact semantics=unchanged");
 #endif
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                identityContext.ScoreReuseDetail = "hit";
+#endif
                 return CachedScoreRecommendations;
             }
 
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            identityContext.ScoreReuseDetail = $"miss cold={CachedScoreRecommendations is null} sameSnapshot={ReferenceEquals(CachedScoreSnapshot, snapshot)} sameExternal={CachedScoreExternalEvidenceGeneration == externalEvidenceGeneration} sameIdentity={string.Equals(CachedScoreIdentityFingerprint, identityFingerprint, StringComparison.Ordinal)} sameInterest={string.Equals(CachedScoreInterestFingerprint, interestFingerprint, StringComparison.Ordinal)}";
+            AIrhythmDataState.WriteDeveloperLog($"SCORE_CACHE_MISS_DETAIL {identityContext.ScoreReuseDetail}");
+#endif
             var scored = Score(snapshot, identityContext, interestSignals)
                 .OrderByDescending(x => x.Score)
                 .ThenBy(x => x.Start)
@@ -1274,6 +1281,28 @@ internal static partial class AIrhythmRecommendationEngine
             + availabilityPriorMass * Math.Clamp(availableGenreFrequency, 0.0d, 1.0d))
            / Math.Max(double.Epsilon, observedTotalWeight + availabilityPriorMass);
 
+    // ScoreResultCacheGate serializes reads, publication and invalidation. Only text matches
+    // survive a manual refresh. Do not retain DTOs, preferences, weights or final scores here.
+    private sealed class TermMatchPass
+    {
+        internal readonly string[] Vocabulary;
+        internal readonly Dictionary<string, string[]> Matches = new(StringComparer.Ordinal);
+        private int _characters;
+        private int _references;
+
+        internal TermMatchPass(string[] vocabulary) => Vocabulary = vocabulary;
+
+        internal void Remember(string text, string[] keys)
+        {
+            if (Matches.Count >= 16000 || text.Length > 4000000 - _characters ||
+                keys.Length > 200000 - _references || !Matches.TryAdd(text, keys)) return;
+            _characters += text.Length;
+            _references += keys.Length;
+        }
+    }
+
+    private static TermMatchPass? PreviousTermMatches;
+
     private static IReadOnlyList<AIrhythmRecommendation> Score(AIrhythmRuntimeSnapshot snapshot, AIrhythmEvidenceIdentityContext identityContext,
         IReadOnlyList<AIrhythmInterestSignal> interestSignals)
     {
@@ -1496,9 +1525,12 @@ internal static partial class AIrhythmRecommendationEngine
         // Its mass grows sublinearly; independent accumulated behavior eventually dominates it.
         var availableGenreCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var availableGenreTotal = 0;
+        var familyByGenre = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var broadcastEvent in snapshot.Events)
         {
-            var family = RecommendationGenreFamily(broadcastEvent.Genre);
+            var rawGenre = broadcastEvent.Genre ?? string.Empty;
+            if (!familyByGenre.TryGetValue(rawGenre, out var family))
+                familyByGenre[rawGenre] = family = RecommendationGenreFamily(rawGenre);
             if (family.Length == 0) continue;
             availableGenreCounts[family] = availableGenreCounts.TryGetValue(family, out var value) ? value + 1 : 1;
             availableGenreTotal++;
@@ -1519,6 +1551,16 @@ internal static partial class AIrhythmRecommendationEngine
         var termUnicodeFallback = new List<KeyValuePair<string, double>>();
         // 作品識別 — Reuse the working set for the entire score pass; never allocate a HashSet for each of the
         // thousands of programme candidates.
+        var vocabulary = termWeights.Keys.Where(key => key.Length >= 2).ToArray();
+        var priorPass = PreviousTermMatches;
+        var reusableTerms = priorPass is not null && priorPass.Vocabulary.SequenceEqual(vocabulary, StringComparer.Ordinal)
+            ? priorPass.Matches : null;
+        var nextPass = new TermMatchPass(vocabulary);
+        var matchingKeys = new List<string>();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var reusedTexts = 0;
+        var scannedTexts = 0;
+#endif
         var candidateTermPrefixes = new HashSet<char>();
         foreach (var entry in termWeights)
         {
@@ -1613,6 +1655,23 @@ internal static partial class AIrhythmRecommendationEngine
         var semanticEvidenceCount = 0;
         var calibrationGroupsByEvent = new Dictionary<AIrhythmCalibrationEventKey, AIrhythmNormalizedEvidenceGroups>();
 #endif
+
+        var genreScores = new Dictionary<string, (double Count, double Share, int Recorded)>(StringComparer.Ordinal);
+        (double Count, double Share, int Recorded) GenreScoreFor(string genreKey)
+        {
+            if (genreScores.TryGetValue(genreKey, out var existing)) return existing;
+            var genreCount = FindGenreEvidence(genreCounts, genreKey);
+            var availableFamily = RecommendationGenreFamily(genreKey);
+            var availabilityFrequency = availableGenreTotal > 0
+                && availableGenreCounts.TryGetValue(availableFamily, out var availableCount)
+                ? (double)availableCount / availableGenreTotal : 0.0d;
+            var genreShare = EstimateGenrePreference(
+                genreCount, genreTotalCount, availabilityFrequency, availabilityPriorMass);
+            var recordedGenreCount = recordedGenreCounts.TryGetValue(genreKey, out var recordedExact)
+                    ? recordedExact : recordedGenreCounts.Where(x => GenreMatches(x.Key, genreKey))
+                        .Select(x => x.Value).DefaultIfEmpty(0).Max();
+            return genreScores[genreKey] = (genreCount, genreShare, recordedGenreCount);
+        }
 
         foreach (var item in snapshot.Events)
         {
@@ -1782,13 +1841,7 @@ internal static partial class AIrhythmRecommendationEngine
                     FindSeriesEvidence(numericServiceAutomatedReservationWeights, numericServiceKey));
             }
             var genreKey = facts.GenreKey;
-            var genreCount = FindGenreEvidence(genreCounts, genreKey);
-            var availableFamily = RecommendationGenreFamily(genreKey);
-            var availabilityFrequency = availableGenreTotal > 0
-                && availableGenreCounts.TryGetValue(availableFamily, out var availableCount)
-                ? (double)availableCount / availableGenreTotal : 0.0d;
-            var genreShare = EstimateGenrePreference(
-                genreCount, genreTotalCount, availabilityFrequency, availabilityPriorMass);
+            var (genreCount, genreShare, recordedGenreCount) = GenreScoreFor(genreKey);
             var hasSeriesIdentityEvidence = historySeriesCount > 0 || reservationSeriesWeight > 0;
             var genreComponentScore = 0.0;
             var seriesComponentScore = 0.0;
@@ -1804,9 +1857,6 @@ internal static partial class AIrhythmRecommendationEngine
                 var genreComponent = Math.Min(20.0, 20.0 * Math.Sqrt(genreShare) * (0.55 + 0.45 * genreEvidence));
                 score += genreComponent;
                 genreComponentScore = genreComponent;
-                var recordedGenreCount = recordedGenreCounts.TryGetValue(genreKey, out var recordedExact)
-                    ? recordedExact : recordedGenreCounts.Where(x => GenreMatches(x.Key, genreKey))
-                        .Select(x => x.Value).DefaultIfEmpty(0).Max();
                 if (recordedGenreCount > 1) reasons.Add("よく録るジャンル");
                 else if (recordedGenreCount > 0) reasons.Add("録画したジャンルと近い");
                 else reasons.Add("予約しているジャンルと近い");
@@ -1865,37 +1915,55 @@ internal static partial class AIrhythmRecommendationEngine
                 }
             }
 
-            // 処理条件 — A non-ASCII cased character can have OrdinalIgnoreCase aliases different from an invariant
-            // single-char fold. In that case retain the original exhaustive comparison, including its Unicode rules.
-            var unusualCase = false;
-            foreach (var c in hay)
+            if (!nextPass.Matches.TryGetValue(hay, out var matchedKeys)
+                && (reusableTerms is null || !reusableTerms.TryGetValue(hay, out matchedKeys)))
             {
-                if (c > 127 && (char.ToUpperInvariant(c) != c || char.ToLowerInvariant(c) != c))
+                matchingKeys.Clear();
+                // 処理条件 — A non-ASCII cased character can have OrdinalIgnoreCase aliases different from an invariant
+                // single-char fold. In that case retain the original exhaustive comparison, including its Unicode rules.
+                var unusualCase = false;
+                foreach (var c in hay)
                 {
-                    unusualCase = true;
-                    break;
+                    if (c > 127 && (char.ToUpperInvariant(c) != c || char.ToLowerInvariant(c) != c))
+                    {
+                        unusualCase = true;
+                        break;
+                    }
                 }
+                if (unusualCase)
+                {
+                    foreach (var termWeight in termWeights)
+                        if (termWeight.Key.Length >= 2 && hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
+                            matchingKeys.Add(termWeight.Key);
+                }
+                else
+                {
+                    candidateTermPrefixes.Clear();
+                    foreach (var c in hay)
+                        candidateTermPrefixes.Add(char.ToUpperInvariant(c));
+                    foreach (var initial in candidateTermPrefixes)
+                        if (termPrefixIndex.TryGetValue(initial, out var bucket))
+                            foreach (var termWeight in bucket)
+                                if (hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
+                                    matchingKeys.Add(termWeight.Key);
+                    foreach (var termWeight in termUnicodeFallback)
+                        if (hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
+                            matchingKeys.Add(termWeight.Key);
+                }
+                matchedKeys = matchingKeys.ToArray();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                scannedTexts++;
+#endif
             }
-            if (unusualCase)
-            {
-                foreach (var termWeight in termWeights)
-                    if (termWeight.Key.Length >= 2 && hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
-                        AccountMatchingTerm(termWeight);
-            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             else
             {
-                candidateTermPrefixes.Clear();
-                foreach (var c in hay)
-                    candidateTermPrefixes.Add(char.ToUpperInvariant(c));
-                foreach (var initial in candidateTermPrefixes)
-                    if (termPrefixIndex.TryGetValue(initial, out var bucket))
-                        foreach (var termWeight in bucket)
-                            if (hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
-                                AccountMatchingTerm(termWeight);
-                foreach (var termWeight in termUnicodeFallback)
-                    if (hay.Contains(termWeight.Key, StringComparison.OrdinalIgnoreCase))
-                        AccountMatchingTerm(termWeight);
+                reusedTexts++;
             }
+#endif
+            nextPass.Remember(hay, matchedKeys);
+            foreach (var matchedKey in matchedKeys)
+                AccountMatchingTerm(new KeyValuePair<string, double>(matchedKey, termWeights[matchedKey]));
 
             // 録画実績・復旧 — Series identity and title-term similarity are two representations of the same title
             // evidence. When a direct Work/series identity match already exists, Terms become a fallback instead of
@@ -2570,6 +2638,10 @@ internal static partial class AIrhythmRecommendationEngine
             $"SCORE_ALLOCATION_PHASES setupBytes={setupBytes} candidateLoopBytes={candidateLoopBytes} preDeviationDiagnosticsBytes={preDeviationDiagnosticsBytes} deviationBytes={deviationBytes} postDeviationDiagnosticsBytes={postDeviationDiagnosticsBytes} accountedBytes={setupBytes + candidateLoopBytes + preDeviationDiagnosticsBytes + deviationBytes + postDeviationDiagnosticsBytes} scope=current_thread_exact checkpoints=no_midphase_logging interpretation=diagnostic_only_not_regression_gate semantics=unchanged");
         AIrhythmDataState.WriteDeveloperLog(
             $"SCORE_ALLOCATION allocatedBytes={scoreAllocatedBytes} events={snapshot.Events.Count} scored={deviationScored.Count} termWeights={termWeights.Count} interestSignals={preparedInterestSignals.Length} scope=current_thread_exact candidateTextLowerCopy=removed termMatchMaterialization=single_pass_top3 interestSignalNormalization=single_pass phaseBreakdown=enabled evaluation=total_allocated_bytes_primary phaseBreakdownInterpretation=diagnostic_only semantics=unchanged");
+#endif
+        PreviousTermMatches = nextPass;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        identityContext.ScoreReuseDetail += $" vocabularySame={reusableTerms is not null} termHits={reusedTexts} termScans={scannedTexts} retainedTexts={nextPass.Matches.Count}";
 #endif
         return deviationScored;
     }

@@ -12,8 +12,12 @@
     <TvAIrPluginHostContractName>plugin-host-foundation</TvAIrPluginHostContractName>
     <TvAIrPluginCompatibilityMajor>1</TvAIrPluginCompatibilityMajor>
     <TvAIrMinimumSupportedPluginHostContractVersion>1.0.0</TvAIrMinimumSupportedPluginHostContractVersion>
-    <!-- Developer Diagnostics build boundary. Developer builds default ON; public builds explicitly select OFF. User operational logs remain enabled. -->
+    <!-- Developer Diagnostics build boundary. Public builds default OFF. User operational logs remain enabled. -->
     <TvAIrDeveloperDiagnostics Condition="'$(TvAIrDeveloperDiagnostics)' == ''">false</TvAIrDeveloperDiagnostics>
+    <TvAIrDeveloperBuildNumber>765</TvAIrDeveloperBuildNumber>
     <DefineConstants Condition="'$(TvAIrDeveloperDiagnostics)' == 'true'">$(DefineConstants);TVAIR_DEVELOPER_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>
+  <ItemGroup Condition="'$(TvAIrDeveloperDiagnostics)' == 'true' And ('$(MSBuildProjectName)' == 'TvAIr' Or '$(MSBuildProjectName)' == 'TvAIrEpgRec')">
+    <AssemblyMetadata Include="TvAIrDeveloperBuildNumber" Value="$(TvAIrDeveloperBuildNumber)" />
+  </ItemGroup>
 </Project>
