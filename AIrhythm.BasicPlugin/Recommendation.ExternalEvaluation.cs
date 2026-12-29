@@ -224,12 +224,13 @@ internal static partial class AIrhythmRecommendationEngine
     // A scored recommendation already carries the genre resolved by CanonicalEvidenceFacts.
     // Comparison and diagnosis use the broad genre family, not EPG subgenre detail.
     // Unknown genres stay unknown; no genre is inferred from a title or a user preference.
-    private static string RecommendationGenreFamily(string? canonicalGenre)
-    {
-        var genre = NormalizeGenre(canonicalGenre);
-        var detailSeparator = genre.IndexOf('/');
-        return detailSeparator > 0 ? genre[..detailSeparator] : genre;
-    }
+    // A missing field contributes no label. Preserve all supplied characters.
+    private static string RawGenre(string? value) => value ?? string.Empty;
+
+    // Parse the supplied hierarchy solely for structural film handling.
+    private static bool IsFilmGenre(string? value)
+        => value == "映画" || value?.StartsWith("映画/", StringComparison.Ordinal) == true
+            || value?.StartsWith("映画／", StringComparison.Ordinal) == true;
 
     private static AIrhythmRecommendation[] InterleaveRecommendationsByWork(
         IReadOnlyList<AIrhythmRecommendation> orderedCandidates,
@@ -270,27 +271,42 @@ internal static partial class AIrhythmRecommendationEngine
         return selected.ToArray();
     }
 
+    private static AIrhythmRecommendation[] RankByEvidence(IEnumerable<AIrhythmRecommendation> items)
+        => items.OrderByDescending(item => item.DeviationRawScore)
+            .ThenByDescending(item => item.EvidenceConfidence)
+            .ThenBy(item => item.Start)
+            .ToArray();
+
     private static AIrhythmRecommendation[] SelectRecommendations(IReadOnlyList<AIrhythmRecommendation> candidates, int limit, AIrhythmEvidenceIdentityContext identityContext)
     {
         // 推薦・学習 — The same continuous, behavior-calibrated evidence drives the main list
         // and all discovery shelves. A zero value means literally no independent content,
         // work or explicit user evidence; it is not a tunable confidence threshold.
         // Ranking is relative to the current learned population, never a genre quota.
+        // The score cache already holds RankByEvidence order. Filtering
+        // preserves it, then the same Work rotation decides the actual cards.
         var supported = candidates
             .Where(item => item.EvidenceRelevance > 0.0d)
-            .OrderByDescending(item => item.DeviationRawScore)
-            .ThenByDescending(item => item.EvidenceConfidence)
-            .ThenBy(item => item.Start)
             .ToArray();
         var selected = InterleaveRecommendationsByWork(supported, limit, identityContext);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var positions = new Dictionary<AIrhythmRecommendation, int>(ReferenceEqualityComparer.Instance);
+        foreach (var card in selected) positions.TryAdd(card, 0);
+        for (var i = 0; i < supported.Length; i++)
+            if (positions.ContainsKey(supported[i])) positions[supported[i]] = i + 1;
+        for (var i = 0; i < selected.Length; i++)
+        {
+            var card = selected[i];
+            AIrhythmDataState.WriteDeveloperLog(
+                $"FINAL_RECOMMENDATION_CARD rank={i + 1} supportedRank={positions[card]} station={card.ServiceName} title={card.Title} start={card.Start:O} work={card.SeriesKey} continuous={card.DeviationRawScore:R} confidence={card.EvidenceConfidence:R} populationFit={card.PopulationFit:R} displayScore={card.Score}");
+        }
         static int DistinctSelectionGenres(IEnumerable<AIrhythmRecommendation> items)
-            => items.Select(item => RecommendationGenreFamily(item.Genre))
+            => items.Select(item => RawGenre(item.Genre))
                 .Where(genre => genre.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .Count();
         AIrhythmDataState.WriteDeveloperLog(
-            $"RECOMMENDATION_GENRE_COVERAGE eligible={supported.Length} eligibleGenres={DistinctSelectionGenres(supported)} selectedGenres={DistinctSelectionGenres(selected)} unknownSelected={selected.Count(item => RecommendationGenreFamily(item.Genre).Length == 0)} selected={selected.Length} policy=continuous_learned_evidence_no_forced_quota");
+            $"RECOMMENDATION_GENRE_COVERAGE eligible={supported.Length} eligibleGenres={DistinctSelectionGenres(supported)} selectedGenres={DistinctSelectionGenres(selected)} unknownSelected={selected.Count(item => RawGenre(item.Genre).Length == 0)} selected={selected.Length} policy=continuous_learned_evidence_no_forced_quota");
         AIrhythmDataState.WriteDeveloperLog(
             $"RECOMMENDATION_EVIDENCE_CALIBRATION scored={candidates.Count} supported={supported.Length} meanConfidence={supported.Select(x => x.EvidenceConfidence).DefaultIfEmpty(0.0d).Average():0.000} meanRelevance={supported.Select(x => x.EvidenceRelevance).DefaultIfEmpty(0.0d).Average():0.000} topSelectedConfidence={selected.Select(x => x.EvidenceConfidence).DefaultIfEmpty(0.0d).Average():0.000} topSelectedRelevance={selected.Select(x => x.EvidenceRelevance).DefaultIfEmpty(0.0d).Average():0.000} genreQuotas=False independentEvidenceRequired=True");
         var selectedOccupancy = selected
@@ -348,10 +364,6 @@ internal static partial class AIrhythmRecommendationEngine
         }
     }
 
-    internal readonly record struct AIrhythmLocalWorkCacheKey(
-        string Title,
-        AIrhythmServiceIdentity Service);
-
     internal readonly record struct AIrhythmLocalEpisodeCacheKey(
         string Title,
         AIrhythmServiceIdentity Service);
@@ -360,9 +372,7 @@ internal static partial class AIrhythmRecommendationEngine
         bool HasIdentity,
         AIrhythmLocalEpisodeIdentity Identity);
 
-    internal readonly record struct AIrhythmLocalWorkAliasKey(
-        string WorkKey,
-        AIrhythmServiceIdentity ServiceIdentity);
+    internal readonly record struct AIrhythmLocalWorkAliasKey(string WorkKey);
 
     internal sealed class AIrhythmEvidenceIdentityContext
     {
@@ -395,6 +405,7 @@ internal static partial class AIrhythmRecommendationEngine
             NumericLocalValuesByService = numericLocalValuesByService;
             NumericEvidenceValuesByService = numericEvidenceValuesByService;
             WorkAliases = workAliases;
+            AliasTargets = workAliases.Values.ToHashSet(StringComparer.OrdinalIgnoreCase);
             ExternalCanonicalTitles = externalCanonicalTitles;
             NormalizationPromotions = normalizationPromotions;
         }
@@ -402,20 +413,15 @@ internal static partial class AIrhythmRecommendationEngine
         public IReadOnlyDictionary<string, int[]> NumericLocalValuesByService { get; }
         public IReadOnlyDictionary<string, int[]> NumericEvidenceValuesByService { get; }
         public IReadOnlyDictionary<AIrhythmLocalWorkAliasKey, string> WorkAliases { get; }
+        internal HashSet<string> AliasTargets { get; }
+        internal IReadOnlyList<TvAirRecordingHistoryDto>? LabelHistory { get; set; }
+        internal Dictionary<(string WorkKey, string BroadcastForm), string> RecordingLabels { get; set; } = new();
         public IReadOnlyDictionary<string, string> ExternalCanonicalTitles { get; }
         public IReadOnlyDictionary<string, AIrhythmNormalizationPromotionEntry> NormalizationPromotions { get; }
         // Snapshot-scoped evidence. No learned title rule survives a refreshed
         // corpus except through the existing multi-day normalization memory.
+        internal QuoteRoleModel QuoteRoles { get; set; } = new();
         internal QuotedDescriptionRoleEvidence? QuotedDescriptionRoles { get; set; }
-
-        // Current-snapshot independent EPG corroboration. Never stored as a learned user preference.
-        // Only an unambiguous repeated broadcast classification can correct contradictory stored history.
-        internal IReadOnlyDictionary<BroadcastGenreEvidenceKey, string> CorroboratedWorkGenres { get; set; }
-            = new Dictionary<BroadcastGenreEvidenceKey, string>();
-        // Read-only, service-scoped historical Work genre. Built once and shared
-        // by every consumer of the canonical evidence facts.
-        internal IReadOnlyDictionary<HistoricalWorkGenreKey, HistoricalWorkGenreAssessment> HistoricalWorkGenres { get; set; }
-            = new Dictionary<HistoricalWorkGenreKey, HistoricalWorkGenreAssessment>();
 
         // 保存・読込 — Build() creates one identity context per immutable runtime snapshot. Cache canonical facts by
         // DTO reference so Score / charts / discovery / search share the exact same canonical result instead of
@@ -445,8 +451,8 @@ internal static partial class AIrhythmRecommendationEngine
         internal int PromotionKeyCacheHits { get; set; }
         internal int PromotionKeyCacheMisses { get; set; }
 #endif
-        internal Dictionary<AIrhythmLocalWorkCacheKey, string> LocalWorkKeys { get; } = new();
-        internal Dictionary<(string Title, AIrhythmServiceIdentity Service, int AiringYear), string> CanonicalWorkResolutions { get; } = new();
+        internal Dictionary<string, string> LocalWorkKeys { get; } = new();
+        internal Dictionary<(string Title, int AiringYear), string> CanonicalWorkResolutions { get; } = new();
         internal int LocalWorkKeyCacheHits { get; set; }
         internal int LocalWorkKeyCacheMisses { get; set; }
         internal Dictionary<AIrhythmLocalEpisodeCacheKey, AIrhythmLocalEpisodeCacheValue> LocalEpisodeIdentities { get; } = new();

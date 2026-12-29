@@ -936,16 +936,38 @@ internal static partial class AIrhythmDataState
         catch { }
     }
 
+    private static bool CanReuseTermMatches(string eventType)
+        => eventType is "ManualRefresh" or "ProgramGuideUpdated" or "RecordingStarted"
+            or "RecordingCompleted" or "RecordingFailed" or "RecordingResultFinalized";
+
     private static void Invalidate(string eventType)
     {
         lock (Gate)
         {
+            if (string.Equals(eventType, "ReservationRemoved", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(eventType, "RecordingResultFinalized", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(eventType, "RecordingFailed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(eventType, "RecordingCompleted", StringComparison.OrdinalIgnoreCase))
+                ResetReservationHistoryLocked();
             _cachedSnapshot = null;
             _cacheGeneration++;
         }
         // 保存・読込 — Release the previous snapshot/recommendation graph immediately. Do this outside Gate to keep
         // the lock order one-way (Score cache -> DataState Gate) and avoid deadlock.
-        AIrhythmRecommendationEngine.InvalidateScoreResultCache(keepTermMatches: eventType == "ManualRefresh");
+        // Keep only the bounded literal matches on guide and recording events.
+        // Reservation changes, reset and unknown events still drop the whole pass.
+        var keepTerms = CanReuseTermMatches(eventType);
+        if (!keepTerms) ClearLearnedUserModelReadCache();
+        if (eventType is "AccumulatedDataReset" or "LearningInformationReset" or "PersistentDataRestored" or "PluginPermissionChanged")
+        {
+            LearningDocument<NormalizationLearnerMemoryState>.Clear();
+            LearningDocument<NormalizationLearnerLongTermState>.Clear();
+            LearningDocument<NormalizationLearnerHypothesisState>.Clear();
+        }
+        AIrhythmRecommendationEngine.InvalidateScoreResultCache(keepTermMatches: keepTerms);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        WriteDeveloperLog($"TERM_INVALIDATION event={eventType} retainMatches={keepTerms} retainScores=False");
+#endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         LogSnapshotInvalidated(eventType);
 #endif

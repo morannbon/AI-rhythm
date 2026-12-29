@@ -186,9 +186,11 @@ internal static partial class AIrhythmDataState
         ITvAirPluginRuntimeContext context, IReadOnlyList<TvAirReservationDto> current)
     {
         IReadOnlyList<TvAirReservationDto> prior;
+        long historyGeneration;
         bool loaded;
         lock (Gate)
         {
+            historyGeneration = _reservationHistoryGeneration;
             loaded = _verifiedReservationHistoryLoaded;
             prior = _verifiedReservationHistory;
         }
@@ -201,7 +203,7 @@ internal static partial class AIrhythmDataState
                     { IncludeSystemEntries = false, Limit = 10000, Status = status })).ToArray();
                 lock (Gate)
                 {
-                    if (ReferenceEquals(_runtimeContext, context))
+                    if (ReferenceEquals(_runtimeContext, context) && historyGeneration == _reservationHistoryGeneration)
                     {
                         _verifiedReservationHistory = fetched.Where(x => IsExistingReservation(x)
                             && (string.Equals(x.Status, "Completed", StringComparison.OrdinalIgnoreCase)
@@ -310,6 +312,9 @@ internal static partial class AIrhythmDataState
         lock (Gate)
         {
             if (!_usageTotalsInitialized || !ReferenceEquals(_runtimeContext, context)) return;
+            var stable = ReferenceEquals(history, _admittedView);
+            if (stable && ReferenceEquals(history, _countedView) && _countedRevision == _usageRecordingLedgerRevision)
+                return;
             foreach (var item in history)
             {
                 if (!item.ResultFinalized || !IsAdmittedRecording(item)
@@ -327,6 +332,11 @@ internal static partial class AIrhythmDataState
                     continue;
                 UsageCountedRecordingKeys.Add(receipt);
                 newCount++;
+            }
+            if (stable)
+            {
+                _countedView = _admittedView;
+                _countedRevision = _usageRecordingLedgerRevision + (newCount == 0 ? 0 : 1);
             }
             if (newCount == 0) return;
             totals = _usageTotals with { RecordingTotal = _usageTotals.RecordingTotal + newCount };
@@ -347,24 +357,18 @@ internal static partial class AIrhythmDataState
         if (!string.Equals(eventType, "RecordingResultFinalized", StringComparison.OrdinalIgnoreCase))
             return;
 
-        lock (Gate)
-        {
-            _verifiedReservationHistory = Array.Empty<TvAirReservationDto>();
-            _verifiedReservationHistoryLoaded = false;
-        }
         var recordingEntity = envelope.EntityId?.Trim() ?? string.Empty;
         var matched = envelope.Payload as TvAirRecordingHistoryDto;
         IReadOnlyList<TvAirRecordingHistoryDto> recent;
         try
         {
-            recent = context.Recordings.ListHistory(new TvAirRecordingHistoryQueryDto
-            {
-                IncludeSystemEntries = false,
-                Limit = 1000
-            });
+            // The archive fills in saved programme text on the next sync.
+            // Only resolve the event through recent history when the payload is incomplete.
+            recent = matched is { ResultFinalized: true } && !string.IsNullOrWhiteSpace(matched.ProgramTitle)
+                ? Array.Empty<TvAirRecordingHistoryDto>() : ReadRecordingHistory(context, 1000);
         }
         catch { recent = Array.Empty<TvAirRecordingHistoryDto>(); }
-        if (matched is null || !matched.ResultFinalized)
+        if (matched is null || !matched.ResultFinalized || string.IsNullOrWhiteSpace(matched.ProgramTitle))
             matched = FindFinalizedEventRecording(recent, recordingEntity, envelope.OccurredAt);
 
         // Hostのファイル識別子と録画履歴IDが一致しなくても、履歴内の確定録画を直接計上する。
@@ -393,18 +397,25 @@ internal static partial class AIrhythmDataState
                 try
                 {
                     var candidate = context.Reservations.Get(matched.ReservationId);
-                    if (candidate is not null && RecordingBelongsToReservationOccurrence(matched, candidate))
+                    if (candidate is not null && IsExistingReservation(candidate) && RecordingBelongsToReservationOccurrence(matched, candidate))
                         origin = candidate;
                 }
                 catch { /* The finalized recording is still saved, but its unverified origin grants no preference. */ }
             }
+            var identity = UsageRecordingIdentity(matched);
+            var detailed = recent.FirstOrDefault(row => row.ResultFinalized && identity.Length > 0
+                && string.Equals(UsageRecordingIdentity(row), identity, StringComparison.OrdinalIgnoreCase)
+                && !HasRecordingFactMetadataConflict(ToRecordingFact(matched), ToRecordingFact(row)));
+            TvAirRecordingHistoryDto[] finalizedRows = detailed is null || ReferenceEquals(matched, detailed)
+                ? new TvAirRecordingHistoryDto[] { matched }
+                : new TvAirRecordingHistoryDto[] { matched, detailed };
             var verifiedOrigin = origin is null ? Array.Empty<TvAirReservationDto>() : new[] { origin };
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            var mergedFacts = MergeFinalizedRecordingFacts(context, new[] { matched }, verifiedOrigin);
+            var mergedFacts = MergeFinalizedRecordingFacts(context, finalizedRows, verifiedOrigin);
             if (mergedFacts > 0)
                 WriteDeveloperLog($"recording fact appended trigger=RecordingResultFinalized identity={UsageRecordingIdentity(matched)} totalFacts={GetRecordingFactCount()}");
 #else
-            _ = MergeFinalizedRecordingFacts(context, new[] { matched }, verifiedOrigin);
+            _ = MergeFinalizedRecordingFacts(context, finalizedRows, verifiedOrigin);
 #endif
             ReconcileRecordingOrigins(context, verifiedOrigin);
             MergeRecoveryAttempts(context, new[] { matched });
@@ -612,7 +623,7 @@ internal static partial class AIrhythmDataState
             IReadOnlyList<TvAirKeywordRuleDto> keywordRules = Array.Empty<TvAirKeywordRuleDto>();
             IReadOnlyList<TvAirRecordingHistoryDto> history = Array.Empty<TvAirRecordingHistoryDto>();
             IReadOnlyList<TvAirRecordingHistoryDto> recoveryHistory = Array.Empty<TvAirRecordingHistoryDto>();
-            IReadOnlyList<TvAirRecordingHistoryDto> recoveryClean = Array.Empty<TvAirRecordingHistoryDto>();
+            var recoveryPlan = AIrhythmRecommendationEngine.RecoveryProjection.Empty;
             IReadOnlyList<TvAirRecordingSessionDto> active = Array.Empty<TvAirRecordingSessionDto>();
             IReadOnlyList<TvAirServiceDto> channels = Array.Empty<TvAirServiceDto>();
             IReadOnlyList<TvAirTunerStatusDto> tuners = Array.Empty<TvAirTunerStatusDto>();
@@ -623,6 +634,7 @@ internal static partial class AIrhythmDataState
             var channelRaw = 0;
 #endif
             var reservationEvidenceVerified = false;
+            var archiveCurrent = false;
 
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             var hostCaptureStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -668,11 +680,19 @@ internal static partial class AIrhythmDataState
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var historyPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-                var hostRecordingHistory = ReadCanonicalRecordingHistory(context, data.RecordingHistory, out var recordingHistorySource);
+                var originRecords = ReadReservationOrigins(context, data.Reservations);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var originsPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
-                var originRecords = ReadReservationOrigins(context, data.Reservations);
+                var hostRecordingHistory = ReadCanonicalRecordingHistory(context, originRecords, out var recordingHistorySource);
+                archiveCurrent = recordingHistorySource == "Recordings.ReadArchive";
+                if (!archiveCurrent)
+                {
+                    lock (Gate)
+                        if (ReferenceEquals(_runtimeContext, context) && _lastSuccessfulSnapshot is { } stable)
+                            return stable with { ReservationEvidenceGeneration = -1 };
+                    errors.Add("録画実績");
+                }
                 // Current Host reservation projection; terminal origins are used only for recording provenance.
                 reservationRecords = data.Reservations
                     .Where(x => x.NetworkId > 0 && x.TransportStreamId > 0 && x.ServiceId > 0 && x.EventNumber > 0)
@@ -712,31 +732,42 @@ internal static partial class AIrhythmDataState
                 var eligibleHostRecovery = hostRecordingHistory
                     .Where(x => recoveryResetCutoff is null
                         || (x.ActualStart ?? x.Start) >= recoveryResetCutoff.Value).ToArray();
-                recoveryClean = VerifiedRecoveryCleanHistory(allRecordingFacts, eligibleHostRecovery, recoveryResetCutoff);
+                var recoveryClean = VerifiedRecoveryCleanHistory(allRecordingFacts, eligibleHostRecovery, recoveryResetCutoff);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var recoveryMerge = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 MergeRecoveryAttempts(context, eligibleHostRecovery, allRecordingFacts);
                 // All three sources are factual; preference admission never filters recovery.
                 // Persistent failed attempts survive expiry of the Host's history window.
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var recoveryRead = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 var factualRecoveryHistory = GetPersistedRecoveryHistory(context, events)
-                    .Concat(allRecordingFacts.Where(AIrhythmRecoveryEvidencePolicy.IsDefective))
+                    .Concat(RecoveryFactsFor(allRecordingFacts, recoveryResetCutoff).Defective)
                     .Concat(eligibleHostRecovery.Where(AIrhythmRecoveryEvidencePolicy.IsDefective))
                     .Where(x => (x.ActualStart ?? x.Start) <= now)
                     .Where(x => !string.IsNullOrWhiteSpace(x.ProgramTitle))
                     .GroupBy(UsageRecordingIdentity, StringComparer.OrdinalIgnoreCase)
                     .Select(g => g.OrderByDescending(x => x.QualityDataAvailable)
-                        .ThenByDescending(x => AIrhythmRecoveryEvidencePolicy.HasVerifiedCompleteQuality(x)).First())
+                        .ThenByDescending(x => AIrhythmRecoveryEvidencePolicy.HasVerifiedCompleteQuality(x))
+                        .ThenByDescending(x => !string.IsNullOrWhiteSpace(x.Summary) || !string.IsNullOrWhiteSpace(x.Detail)).First())
                     .OrderByDescending(x => x.ActualStart ?? x.Start)
                     .ToArray();
-                var recoveryResolution = new AIrhythmRecommendationEngine.RecoveryResolutionIndex(recoveryClean);
-                recoveryHistory = factualRecoveryHistory.Where(recoveryResolution.NeedsRecovery).ToArray();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                var recoveryPlanStart = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+                recoveryPlan = AIrhythmRecommendationEngine.BuildRecoveryPlan(factualRecoveryHistory, recoveryClean, events, now);
+                recoveryHistory = recoveryPlan.Pending;
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var auditPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
+                WriteDeveloperLog($"RECOVERY_PHASE_TIMING cleanMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryPhaseTick, recoveryMerge).TotalMilliseconds:0} mergeMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryMerge, recoveryRead).TotalMilliseconds:0} readMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryRead, recoveryPlanStart).TotalMilliseconds:0} planMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryPlanStart, auditPhaseTick).TotalMilliseconds:0} events={events.Count}");
                 AuditRecoveryEpgCandidates(context, events,
                     recoveryHistory.Select(UsageRecordingIdentity).ToHashSet(StringComparer.OrdinalIgnoreCase));
 #endif
                 history = recordingFactHistory;
                 lock (Gate) reservationEvidenceVerified = _recordingFactsLoaded
                     && _verifiedReservationHistoryLoaded && RecordingFactsDirtyMonths.Count == 0
-                    && recordingHistorySource == "Recordings.ListHistory"
+                    && archiveCurrent
                     && _cacheGeneration == captureGeneration;
                 if (reservationEvidenceVerified)
                 {
@@ -747,7 +778,7 @@ internal static partial class AIrhythmDataState
                 ReportRecordingQualityPersistence(recordingFactHistory, admittedHostHistory, recoveryHistory);
 #endif
                 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                WriteDeveloperLog($"canonical recording facts source=AIrhythm.PersistentRecordingFacts facts={history.Count} seeded={seededRecordingFacts} hostRaw={hostRecordingHistory.Count} hostSource={recordingHistorySource} snapshotRaw={data.RecordingHistory.Count} retention=append_success_terminal_no_host_deletion consumers=score,localEvidence,dashboard,selection,discovery,search,interest");
+                WriteDeveloperLog($"canonical recording facts source=AIrhythm.PersistentRecordingFacts facts={history.Count} seeded={seededRecordingFacts} hostRaw={hostRecordingHistory.Count} hostSource={recordingHistorySource} retention=archive_delta_verified consumers=score,localEvidence,dashboard,selection,discovery,search,interest");
                 #endif
                 var eligibleReservationIds = data.Reservations
                     .Where(AIrhythmPreferenceOriginPolicy.AllowsReservation)
@@ -763,7 +794,7 @@ internal static partial class AIrhythmDataState
                     .ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 var endPhaseTick = System.Diagnostics.Stopwatch.GetTimestamp();
-                WriteDeveloperLog($"SNAPSHOT_POST_OPEN_TIMING historyMs={System.Diagnostics.Stopwatch.GetElapsedTime(historyPhaseTick, originsPhaseTick).TotalMilliseconds:0} originsMs={System.Diagnostics.Stopwatch.GetElapsedTime(originsPhaseTick, factsPhaseTick).TotalMilliseconds:0} factsMs={System.Diagnostics.Stopwatch.GetElapsedTime(factsPhaseTick, projectionPhaseTick).TotalMilliseconds:0} projectionMs={System.Diagnostics.Stopwatch.GetElapsedTime(projectionPhaseTick, recoveryPhaseTick).TotalMilliseconds:0} recoveryMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryPhaseTick, auditPhaseTick).TotalMilliseconds:0} auditMs={System.Diagnostics.Stopwatch.GetElapsedTime(auditPhaseTick, endPhaseTick).TotalMilliseconds:0}");
+                WriteDeveloperLog($"SNAPSHOT_POST_OPEN_TIMING originsMs={System.Diagnostics.Stopwatch.GetElapsedTime(historyPhaseTick, originsPhaseTick).TotalMilliseconds:0} historyMs={System.Diagnostics.Stopwatch.GetElapsedTime(originsPhaseTick, factsPhaseTick).TotalMilliseconds:0} factsMs={System.Diagnostics.Stopwatch.GetElapsedTime(factsPhaseTick, projectionPhaseTick).TotalMilliseconds:0} projectionMs={System.Diagnostics.Stopwatch.GetElapsedTime(projectionPhaseTick, recoveryPhaseTick).TotalMilliseconds:0} recoveryMs={System.Diagnostics.Stopwatch.GetElapsedTime(recoveryPhaseTick, auditPhaseTick).TotalMilliseconds:0} auditMs={System.Diagnostics.Stopwatch.GetElapsedTime(auditPhaseTick, endPhaseTick).TotalMilliseconds:0}");
 #endif
                 tuners = data.Tuners;
             }
@@ -836,7 +867,7 @@ internal static partial class AIrhythmDataState
 #else
                     , revision);
 #endif
-            snapshot = snapshot with { RecoveryCleanHistory = recoveryClean,
+            snapshot = snapshot with { RecoveryPlan = recoveryPlan,
                 ReservationEvidenceGeneration = reservationEvidenceVerified ? captureGeneration : -1 };
 
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -844,10 +875,11 @@ internal static partial class AIrhythmDataState
 #endif
             lock (Gate)
             {
-                if (ReferenceEquals(_runtimeContext, context) && snapshotResult.Success)
+                if (ReferenceEquals(_runtimeContext, context) && archiveCurrent && snapshotResult.Success && _cacheGeneration == captureGeneration)
+                {
                     _lastSuccessfulSnapshot = snapshot;
-                if (ReferenceEquals(_runtimeContext, context) && snapshotResult.Success && _cacheGeneration == captureGeneration)
-                    _cachedSnapshot = snapshot;
+                    if (reservationEvidenceVerified) _cachedSnapshot = snapshot;
+                }
             }
             return snapshot;
         }
@@ -855,36 +887,20 @@ internal static partial class AIrhythmDataState
 
     private static IReadOnlyList<TvAirRecordingHistoryDto> ReadCanonicalRecordingHistory(
         ITvAirPluginRuntimeContext context,
-        IReadOnlyList<TvAirRecordingHistoryDto> snapshotFallback,
-        out string source)
+        IReadOnlyList<TvAirReservationDto> origins, out string source)
     {
         try
         {
-            var fullHistory = context.Recordings.ListHistory(new TvAirRecordingHistoryQueryDto
-            {
-                IncludeSystemEntries = false,
-                Limit = 10000
-            });
-
-            if (fullHistory.Count > 0 || snapshotFallback.Count == 0)
-            {
-                source = "Recordings.ListHistory";
-                return fullHistory;
-            }
+            var delta = SyncRecordingArchive(context, origins);
+            source = "Recordings.ReadArchive";
+            return delta;
         }
-        #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         catch (Exception ex)
-        #else
-        catch (Exception)
-        #endif
         {
-            #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-            WriteDeveloperLog($"canonical recording history primary read failed type={ex.GetType().Name} fallback=snapshot");
-            #endif
+            ReportFailure(context, "recordingArchive", ex);
+            source = "archive_retry";
+            return Array.Empty<TvAirRecordingHistoryDto>();
         }
-
-        source = "DataSnapshot.recording-history(fallback)";
-        return snapshotFallback;
     }
 
     private static SnapshotReadResult ReadRuntimeSnapshot(ITvAirPluginRuntimeContext context)
@@ -1038,7 +1054,6 @@ internal static partial class AIrhythmDataState
             var data = new RuntimeSnapshotData(
                 Project("program-guide", previous?.Data.ProgramEvents),
                 Project("reservations", previous?.Data.Reservations),
-                Project("recording-history", previous?.Data.RecordingHistory),
                 Project("recording-active", previous?.Data.ActiveRecordings),
                 Project("channels", previous?.Data.Channels),
                 Project("tuners", previous?.Data.Tuners));
@@ -1121,7 +1136,7 @@ internal static partial class AIrhythmDataState
     }
 
     private static readonly string[] RuntimeSnapshotSources =
-        { "program-guide", "reservations", "recording-history", "recording-active", "channels", "tuners" };
+        { "program-guide", "reservations", "recording-active", "channels", "tuners" };
 
     private sealed record VerifiedHostSnapshot(string Revision, string SchemaVersion,
         IReadOnlyDictionary<string, string> SourceRevisions, IReadOnlyDictionary<string, int> SourceCounts,
@@ -1142,7 +1157,7 @@ internal static partial class AIrhythmDataState
 
         internal static VerifiedHostSnapshot? Create(TvAirSnapshotDescriptor descriptor, RuntimeSnapshotData data)
         {
-            var counts = new[] { data.ProgramEvents.Count, data.Reservations.Count, data.RecordingHistory.Count,
+            var counts = new[] { data.ProgramEvents.Count, data.Reservations.Count,
                 data.ActiveRecordings.Count, data.Channels.Count, data.Tuners.Count };
             if (string.IsNullOrWhiteSpace(descriptor.Revision) || string.IsNullOrWhiteSpace(descriptor.SchemaVersion)
                 || descriptor.ItemCount != counts.Sum()) return null;
@@ -1163,7 +1178,6 @@ internal static partial class AIrhythmDataState
     private sealed record RuntimeSnapshotData(
         IReadOnlyList<TvAirProgramEventDto> ProgramEvents,
         IReadOnlyList<TvAirReservationDto> Reservations,
-        IReadOnlyList<TvAirRecordingHistoryDto> RecordingHistory,
         IReadOnlyList<TvAirRecordingSessionDto> ActiveRecordings,
         IReadOnlyList<TvAirServiceDto> Channels,
         IReadOnlyList<TvAirTunerStatusDto> Tuners);
@@ -1388,7 +1402,7 @@ internal static partial class AIrhythmDataState
             DateTimeOffset.MinValue,
             Array.Empty<string>(),
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, double>(StringComparer.Ordinal),
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
@@ -1411,88 +1425,83 @@ internal static partial class AIrhythmDataState
         {
             try
             {
-                var stored = context.Storage.Get(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey);
-                // 処理条件 — EntityNotFound is a genuine empty installation. Every other read failure (including permission,
-                // disconnect, malformed data and a newer schema) must preserve the stored original without a write.
-                if (!stored.Succeeded)
-                    mayPersistUserModel = stored.Error?.Code == TvAirErrorCode.EntityNotFound;
-                else if (stored.Value is null)
-                    mayPersistUserModel = false;
+                var cacheable = false;
+                AIrhythmLearnedUserModelState RestoreModel(global::TvAIrPlugin.Storage.PluginStorageEntry item)
+                {
+                    var json = item.Value?.ToString();
+                    if (string.IsNullOrWhiteSpace(json)) throw new InvalidDataException("Empty user model");
+                    var model = DeserializeLearnedUserModel(json, item.Revision);
+                    if (model is null || model.SchemaVersion != LearnedUserModelSchemaVersion)
+                        throw new InvalidDataException("Unsupported user model");
+                    retiredBindings = ReadRetiredAiringBindings(json);
+                    cacheable = retiredBindings is null && json.Length <= LearnedUserModelReadCacheMaxCharacters;
+                    return model;
+                }
+                var loaded = ConditionalUserModel.Read(context, LearnedUserModelStorageNamespace, LearnedUserModelStorageKey,
+                    () => context.Storage.Get(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey),
+                    RestoreModel, _ => cacheable, out observedUserModelRevision);
+                if (loaded is null) ClearLearnedUserModelReadCache();
                 else
                 {
-                    observedUserModelRevision = stored.Value.Revision;
-                    var json = stored.Value.Value?.ToString();
-                    if (string.IsNullOrWhiteSpace(json))
-                        mayPersistUserModel = false;
-                    else
+                    var basePreferenceCompatible = loaded.BasePreferenceLogicVersion == BasePreferenceLogicVersion;
+                    state = loaded with
                     {
-                        var loaded = DeserializeLearnedUserModel(json, stored.Value.Revision);
-                        retiredBindings = ReadRetiredAiringBindings(json);
-                        if (loaded is not null && loaded.SchemaVersion == LearnedUserModelSchemaVersion)
-                        {
-                        var basePreferenceCompatible = loaded.BasePreferenceLogicVersion == BasePreferenceLogicVersion;
-                        state = loaded with
-                        {
-                            ObservationCount = basePreferenceCompatible ? loaded.ObservationCount : 0,
-                            SeenObservationIds = basePreferenceCompatible
-                                ? loaded.SeenObservationIds ?? Array.Empty<string>()
-                                : Array.Empty<string>(),
-                            WorkWeights = basePreferenceCompatible
-                                ? CopyMap(loaded.WorkWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            GenreWeights = basePreferenceCompatible
-                                ? CopyMap(loaded.GenreWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            TermWeights = basePreferenceCompatible
-                                ? CopyMap(loaded.TermWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            ServiceWeights = basePreferenceCompatible
-                                ? CopyMap(loaded.ServiceWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            HourWeights = basePreferenceCompatible
-                                ? CopyMap(loaded.HourWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            // 推薦・学習 — Contributor extraction is independently versioned so parser corrections can rebuild only this
-                            // axis without discarding established contributor evidence.
-                            ContributorWeights = loaded.ContributorLogicVersion == ContributorLogicVersion
-                                ? CopyMap(loaded.ContributorWeights)
-                                : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                            SeenContributorObservationIds = loaded.ContributorLogicVersion == ContributorLogicVersion
-                                ? loaded.SeenContributorObservationIds ?? Array.Empty<string>()
-                                : Array.Empty<string>(),
-                            ContributorLogicVersion = ContributorLogicVersion,
-                            ContributorFactWorkKeys = loaded.ContributorLogicVersion == ContributorLogicVersion
-                                ? new Dictionary<string, string>(loaded.ContributorFactWorkKeys ?? new Dictionary<string, string>(), StringComparer.Ordinal)
-                                : new Dictionary<string, string>(StringComparer.Ordinal),
-                            BasePreferenceLogicVersion = BasePreferenceLogicVersion,
-                            // 処理条件 — Retain only recorded per-observation weights; never reconstruct historical intent from current
-                            // keyword rule definitions.
-                            BaseEvidenceLedger = basePreferenceCompatible
-                                ? new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(
-                                    loaded.BaseEvidenceLedger ?? new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(),
-                                    StringComparer.Ordinal)
-                                : new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(StringComparer.Ordinal),
-                            ContributorEvidenceLedger = loaded.ContributorLogicVersion == ContributorLogicVersion
-                                ? new Dictionary<string, AIrhythmContributorEvidenceReceipt>(
-                                    loaded.ContributorEvidenceLedger ?? new Dictionary<string, AIrhythmContributorEvidenceReceipt>(),
-                                    StringComparer.Ordinal)
-                                : new Dictionary<string, AIrhythmContributorEvidenceReceipt>(StringComparer.Ordinal)
-                        };
+                        ObservationCount = basePreferenceCompatible ? loaded.ObservationCount : 0,
+                        SeenObservationIds = basePreferenceCompatible
+                            ? loaded.SeenObservationIds ?? Array.Empty<string>()
+                            : Array.Empty<string>(),
+                        WorkWeights = basePreferenceCompatible
+                            ? CopyMap(loaded.WorkWeights)
+                            : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+                        GenreWeights = basePreferenceCompatible && loaded.GenreWeights is { } savedGenres
+                            ? new Dictionary<string, double>(savedGenres, StringComparer.Ordinal)
+                            : new Dictionary<string, double>(StringComparer.Ordinal),
+                        TermWeights = basePreferenceCompatible
+                            ? CopyMap(loaded.TermWeights)
+                            : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+                        ServiceWeights = basePreferenceCompatible
+                            ? CopyMap(loaded.ServiceWeights)
+                            : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+                        HourWeights = basePreferenceCompatible
+                            ? CopyMap(loaded.HourWeights)
+                            : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+                        // 推薦・学習 — Contributor extraction is independently versioned so parser corrections can rebuild only this
+                        // axis without discarding established contributor evidence.
+                        ContributorWeights = loaded.ContributorLogicVersion == ContributorLogicVersion
+                            ? CopyMap(loaded.ContributorWeights)
+                            : new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+                        SeenContributorObservationIds = loaded.ContributorLogicVersion == ContributorLogicVersion
+                            ? loaded.SeenContributorObservationIds ?? Array.Empty<string>()
+                            : Array.Empty<string>(),
+                        ContributorLogicVersion = ContributorLogicVersion,
+                        ContributorFactWorkKeys = loaded.ContributorLogicVersion == ContributorLogicVersion
+                            ? new Dictionary<string, string>(loaded.ContributorFactWorkKeys ?? new Dictionary<string, string>(), StringComparer.Ordinal)
+                            : new Dictionary<string, string>(StringComparer.Ordinal),
+                        BasePreferenceLogicVersion = BasePreferenceLogicVersion,
+                        // 処理条件 — Retain only recorded per-observation weights; never reconstruct historical intent from current
+                        // keyword rule definitions.
+                        BaseEvidenceLedger = basePreferenceCompatible
+                            ? new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(
+                                loaded.BaseEvidenceLedger ?? new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(),
+                                StringComparer.Ordinal)
+                            : new Dictionary<string, AIrhythmBaseEvidenceLedgerEntry>(StringComparer.Ordinal),
+                        ContributorEvidenceLedger = loaded.ContributorLogicVersion == ContributorLogicVersion
+                            ? new Dictionary<string, AIrhythmContributorEvidenceReceipt>(
+                                loaded.ContributorEvidenceLedger ?? new Dictionary<string, AIrhythmContributorEvidenceReceipt>(),
+                                StringComparer.Ordinal)
+                            : new Dictionary<string, AIrhythmContributorEvidenceReceipt>(StringComparer.Ordinal)
+                    };
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        loadedObservations = state.ObservationCount;
+                    loadedObservations = state.ObservationCount;
 #endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        loadedContributorMappings = state.ContributorFactWorkKeys?.Count ?? 0;
-                        loadedContributorFactIds = state.SeenContributorObservationIds?.Length ?? 0;
+                    loadedContributorMappings = state.ContributorFactWorkKeys?.Count ?? 0;
+                    loadedContributorFactIds = state.SeenContributorObservationIds?.Length ?? 0;
 #endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        if (!basePreferenceCompatible)
-                            WriteDeveloperLog($"USER_MODEL_BASE_MIGRATION result=REBUILD previousLogic={loaded.BasePreferenceLogicVersion} nextLogic={BasePreferenceLogicVersion} previousObservations={loaded.ObservationCount} rebuildContributorLogic={loaded.ContributorLogicVersion != ContributorLogicVersion} reason=program_origin_absence_from_all_learning_axes");
+                    if (!basePreferenceCompatible)
+                        WriteDeveloperLog($"USER_MODEL_BASE_MIGRATION result=REBUILD previousLogic={loaded.BasePreferenceLogicVersion} nextLogic={BasePreferenceLogicVersion} previousObservations={loaded.ObservationCount} rebuildContributorLogic={loaded.ContributorLogicVersion != ContributorLogicVersion} reason=program_origin_absence_from_all_learning_axes");
 #endif
-                        }
-                        else
-                            mayPersistUserModel = false;
-                    }
                 }
             }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -1502,6 +1511,7 @@ internal static partial class AIrhythmDataState
 #endif
             {
                 mayPersistUserModel = false;
+                ClearLearnedUserModelReadCache();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 WriteDeveloperLog($"USER_MODEL_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=preserve_existing_storage");
 #endif
@@ -1575,25 +1585,19 @@ internal static partial class AIrhythmDataState
         var contributorDiagnosticWorks = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 #endif
 
-        static void Add(Dictionary<string, double> map, string? key, double value = 1.0d)
+        void Add(Dictionary<string, double> map, string? key, double value = 1.0d)
         {
-            var normalized = (key ?? string.Empty).Trim();
+            var normalized = ReferenceEquals(map, genre) ? key ?? string.Empty : (key ?? string.Empty).Trim();
             if (normalized.Length == 0) return;
             map[normalized] = map.TryGetValue(normalized, out var current) ? current + value : value;
         }
 
-        // Restore historical genre contributions only when the current observation
-        // can be matched to its exact saved per-observation ledger. Other learned
-        // axes, counts, identifiers and untraceable older preferences are untouched.
-        var reconciledGenres = 0;
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        var deferredGenreReconciliations = 0;
-#endif
         var reconciledWorks = 0;
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var deferredWorkReconciliations = 0;
 #endif
         var processedObservationIds = new HashSet<string>(StringComparer.Ordinal);
+        ContributorLookup? workLookup = null;
         foreach (var observation in observationRows)
         {
             if (string.IsNullOrWhiteSpace(observation.ObservationId))
@@ -1654,6 +1658,7 @@ internal static partial class AIrhythmDataState
                     && !string.IsNullOrWhiteSpace(observation.WorkKey))
                 {
                     contributorFactWorkKeys[contributorSeenId] = observation.WorkKey;
+                    workLookup?.Add(contributorSeenId);
                     contributorProvenanceAdded++;
                 }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -1678,11 +1683,11 @@ internal static partial class AIrhythmDataState
 
             var isNewContributorObservation = newContributorRows.Count > 0;
             // Re-key a historical Work receipt only when the same observation, service and
-            // independently corroborated canonical alias agree. A verified non-empty local key
+            // independently corroborated alias or explicit spelling agree. A verified local key
             // is the sole destination for both the base receipt and contributor provenance.
             var verifiedObservationWorkKey = observation.WorkKey;
             if (!isNewBaseObservation && seen.Contains(observation.ObservationId)
-                && observation.LearnWork
+                && (observation.LearnWork || verifiedWorkAliases is not null || AIrhythmRecommendationEngine.IsEditionKey(verifiedObservationWorkKey))
                 && !string.IsNullOrWhiteSpace(verifiedObservationWorkKey)
                 && observation.ObservationId.StartsWith("reservation:", StringComparison.Ordinal)
                 && baseEvidenceLedger.TryGetValue(observation.ObservationId, out var originalWork)
@@ -1691,9 +1696,12 @@ internal static partial class AIrhythmDataState
                 && !string.IsNullOrWhiteSpace(originalWork.ServiceKey)
                 && string.Equals(originalWork.ServiceKey, observation.ServiceKey, StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(originalWork.WorkKey, verifiedObservationWorkKey, StringComparison.OrdinalIgnoreCase)
-                && verifiedWorkAliases is not null
-                && verifiedWorkAliases.TryGetValue($"{originalWork.ServiceKey}|{originalWork.WorkKey}", out var verifiedCanonical)
-                && string.Equals(verifiedCanonical, verifiedObservationWorkKey, StringComparison.OrdinalIgnoreCase))
+                && (AIrhythmRecommendationEngine.IsEditionCorrection(originalWork.WorkKey, verifiedObservationWorkKey)
+                    || AIrhythmRecommendationEngine.CanRestoreRecordedWork(observation.RecordedTitleProof,
+                        originalWork.WorkKey, verifiedObservationWorkKey)
+                    || (verifiedWorkAliases is not null
+                        && verifiedWorkAliases.TryGetValue(originalWork.WorkKey, out var verifiedCanonical)
+                        && string.Equals(verifiedCanonical, verifiedObservationWorkKey, StringComparison.OrdinalIgnoreCase))))
             {
                 if (work.TryGetValue(originalWork.WorkKey, out var credited)
                     && credited + 0.0000001d >= originalWork.Work)
@@ -1702,8 +1710,8 @@ internal static partial class AIrhythmDataState
                     Add(work, verifiedObservationWorkKey, originalWork.Work);
                     baseEvidenceLedger[observation.ObservationId] = originalWork with { WorkKey = verifiedObservationWorkKey };
                     var contributorPrefix = $"observation:{observation.ObservationId}|";
-                    foreach (var factId in contributorFactWorkKeys.Keys.Where(x =>
-                                 x.StartsWith(contributorPrefix, StringComparison.Ordinal)).ToArray())
+                    workLookup ??= new ContributorLookup(contributorFactWorkKeys.Keys);
+                    foreach (var factId in workLookup.Matching(contributorPrefix))
                     {
                         if (string.Equals(contributorFactWorkKeys[factId], originalWork.WorkKey,
                                 StringComparison.OrdinalIgnoreCase))
@@ -1713,41 +1721,6 @@ internal static partial class AIrhythmDataState
                 }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                 else deferredWorkReconciliations++;
-#endif
-            }
-            if (!isNewBaseObservation && seen.Contains(observation.ObservationId)
-                && observation.ReconcileGenreEvidence && observation.LearnGenre
-                && observation.ObservationId.StartsWith("reservation:", StringComparison.Ordinal)
-                && baseEvidenceLedger.TryGetValue(observation.ObservationId, out var original)
-                && original.Genre > 0
-                && !string.IsNullOrWhiteSpace(original.ServiceKey)
-                && !string.IsNullOrWhiteSpace(observation.ServiceKey)
-                && string.Equals(original.WorkKey, observation.WorkKey, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(original.ServiceKey, observation.ServiceKey, StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(original.GenreKey, observation.GenreKey, StringComparison.OrdinalIgnoreCase))
-            {
-                // A partial or inconsistent aggregate is not a license to
-                // subtract someone else's learning evidence.
-                if (string.IsNullOrWhiteSpace(original.GenreKey)
-                    || (genre.TryGetValue(original.GenreKey, out var credited)
-                        && credited + 0.0000001d >= original.Genre))
-                {
-                    if (!string.IsNullOrWhiteSpace(original.GenreKey))
-                        SubtractLearnedCredit(genre, original.GenreKey, original.Genre);
-                    var replacementGenre = (observation.GenreKey ?? string.Empty).Trim();
-                    if (replacementGenre.Length > 0)
-                        Add(genre, replacementGenre, original.Genre);
-                    baseEvidenceLedger[observation.ObservationId] = original with
-                    {
-                        GenreKey = replacementGenre,
-                        // Keep the original credited weight while suspended so
-                        // later verified evidence can restore that very credit.
-                        Genre = original.Genre
-                    };
-                    reconciledGenres++;
-                }
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                else deferredGenreReconciliations++;
 #endif
             }
             if (!isNewBaseObservation && !isNewContributorObservation)
@@ -1807,6 +1780,7 @@ internal static partial class AIrhythmDataState
                     if (!string.IsNullOrWhiteSpace(observation.WorkKey) && !contributorFactWorkKeys.ContainsKey(factId))
                     {
                         contributorFactWorkKeys[factId] = observation.WorkKey;
+                        workLookup?.Add(factId);
                         contributorProvenanceAdded++;
                     }
                 }
@@ -1823,6 +1797,7 @@ internal static partial class AIrhythmDataState
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var deferredCohortReceipts = 0;
 #endif
+        ContributorLookup? cohortLookup = null;
         foreach (var cohort in baseEvidenceLedger
             .Where(x => !string.IsNullOrWhiteSpace(x.Value.EvidenceCohortKey))
             .GroupBy(x => x.Value.EvidenceCohortKey, StringComparer.Ordinal))
@@ -1883,8 +1858,8 @@ internal static partial class AIrhythmDataState
                     rebalancedReceipts++;
                 }
                 var prefix = $"observation:{observationId}|";
-                foreach (var factId in contributorEvidenceLedger.Keys.Where(x =>
-                             x.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+                cohortLookup ??= new ContributorLookup(contributorEvidenceLedger.Keys);
+                foreach (var factId in cohortLookup.Matching(prefix))
                 {
                     var credited = contributorEvidenceLedger[factId];
                     if (credited.CohortScale <= 0.0d || !double.IsFinite(credited.CohortScale)) continue;
@@ -1925,7 +1900,7 @@ internal static partial class AIrhythmDataState
             LearnedUserModelSchemaVersion,
             observationCount,
             newObservations > 0 || contributorBackfills > 0 || contributorProvenanceAdded > 0
-                || bookingEvidenceChanged || reconciledGenres > 0 || reconciledWorks > 0
+                || bookingEvidenceChanged || reconciledWorks > 0
                 || rebalancedReceipts > 0 || rebalancedContributorReceipts > 0 || cohortProvenanceBackfills > 0
                     ? DateTimeOffset.Now : state.UpdatedAt,
             seen.ToArray(),
@@ -1952,12 +1927,13 @@ internal static partial class AIrhythmDataState
 #endif
         if (context is not null && mayPersistUserModel && authority is not null && IsCurrentReservationEvidence(authority)
             && (newObservations > 0 || contributorBackfills > 0 || contributorProvenanceAdded > 0
-                || bookingEvidenceChanged || reconciledGenres > 0 || reconciledWorks > 0
+                || bookingEvidenceChanged || reconciledWorks > 0
                 || rebalancedReceipts > 0 || rebalancedContributorReceipts > 0 || cohortProvenanceBackfills > 0))
         {
             try
             {
                 var json = JsonSerializer.Serialize(next, JsonOptions);
+                ConditionalUserModel.Clear();
                 var written = context.Storage.Set(LearnedUserModelStorageNamespace, LearnedUserModelStorageKey, json,
                     expectedRevision: observedUserModelRevision);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -2022,7 +1998,6 @@ internal static partial class AIrhythmDataState
         var userModelAfterPersistence = GC.GetAllocatedBytesForCurrentThread();
         var maturity = effectiveObservationCount <= 0 ? 0.0d : effectiveObservationCount / (effectiveObservationCount + 100.0d);
         WriteDeveloperLog($"USER_MODEL_BASE_EVIDENCE_LEDGER result=OBSERVED persistedEntries={baseEvidenceLedger.Count} addedThisRun={ledgerNewEntries} legacyWithoutPerFactProvenance={Math.Max(0L, observationCount - baseEvidenceLedger.Count)} incompleteLegacyLedgerEntries={baseLedgerIncomplete} saveStatus={storedContributorSaveStatus} immediateReadback={baseLedgerReadback} termIdentity=exact_deduplicated_first16 hourIdentity=credited_hour policy=preserve_historical_aggregate_no_inferred_reweighting futureRecalibration=ledger_only storageMutation=conditional_current_evidence");
-        WriteDeveloperLog($"USER_MODEL_GENRE_RECONCILIATION corrected={reconciledGenres} deferred={deferredGenreReconciliations} verifiedPerObservationLedgerOnly=True legacyWithoutLedgerPreserved=True storageMutation=conditional");
         WriteDeveloperLog($"USER_MODEL_WORK_RECONCILIATION corrected={reconciledWorks} deferred={deferredWorkReconciliations} evidence=same_service_confirmed_alias verifiedPerObservationLedgerOnly=True legacyWithoutLedgerPreserved=True storageMutation=conditional");
         WriteDeveloperLog($"USER_MODEL_MEMORY result=OK loadedObservations={loadedObservations} storedObservations={observationCount} newObservations={newObservations} contributorBackfills={contributorBackfills} works={work.Count} genres={genre.Count} terms={terms.Count} services={service.Count} hours={hour.Count} contributors={contributors.Count} maturity={maturity:0.000} effectiveObservations={effectiveObservationCount:0.000} source=cohort_balanced_behavior automaticReservationLearning=one_rule_one_weak_intent searchCastContributorLearning=originating_rule_only repeatedRuleEpisodes=durable_facts_not_independent_preferences programTimeSlotLearning=zero notConditionLearning=zero renderingDoesNotTeach=True titleSpecificRules=False productionScoreMutation=True discoveryMutation=True");
 

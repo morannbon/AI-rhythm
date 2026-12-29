@@ -2,6 +2,395 @@ namespace AIrhythm.BasicPlugin;
 
 internal static partial class AIrhythmRecommendationEngine
 {
+    internal sealed record RecoveryIssue(TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart,
+        bool Failure, long Severity);
+    internal sealed record RecoveryOffer(AIrhythmRecoveryBroadcastIdentity Identity, RecoveryIssue Issue,
+        TvAirProgramEventDto Event);
+    internal sealed record RecoveryProjection(TvAirRecordingHistoryDto[] Pending, RecoveryOffer[] Offers,
+        int Unresolved, int Resolved, int Deferred)
+    {
+        internal IReadOnlyDictionary<AIrhythmRecoveryBroadcastIdentity, RecoveryIssue> Issues { get; init; }
+            = new Dictionary<AIrhythmRecoveryBroadcastIdentity, RecoveryIssue>();
+        internal IReadOnlyList<(AIrhythmRecoveryBroadcastIdentity Key, TvAirProgramEventDto Event)> Unmatched { get; init; }
+            = Array.Empty<(AIrhythmRecoveryBroadcastIdentity, TvAirProgramEventDto)>();
+        internal IReadOnlyList<TvAirProgramEventDto> FilmGuide { get; init; } = Array.Empty<TvAirProgramEventDto>();
+        internal static readonly RecoveryProjection Empty = new(Array.Empty<TvAirRecordingHistoryDto>(),
+            Array.Empty<RecoveryOffer>(), 0, 0, 0);
+    }
+
+    internal static RecoveryProjection BuildRecoveryPlan(IReadOnlyList<TvAirRecordingHistoryDto> recordings,
+        IReadOnlyList<TvAirRecordingHistoryDto> clean, IReadOnlyList<TvAirProgramEventDto> programmes, DateTimeOffset now)
+    {
+        var recoveryResolution = new RecoveryResolutionIndex(clean);
+        var unresolvedIssues = new Dictionary<AIrhythmRecoveryBroadcastIdentity, RecoveryIssue>();
+        var pending = new List<TvAirRecordingHistoryDto>();
+        var candidates = new List<(TvAirRecordingHistoryDto Row, AIrhythmRecoveryBroadcastIdentity Key)>();
+        var pendingByTitle = new Dictionary<(string Title, int Season), List<AIrhythmRecoveryBroadcastIdentity>>();
+        var resolved = 0;
+        var deferred = 0;
+        foreach (var source in recordings)
+        {
+            if (!AIrhythmRecoveryEvidencePolicy.IsDefective(source)) continue;
+            if (!recoveryResolution.TryIdentity(source, out var identity))
+            {
+                deferred++;
+                pending.Add(source);
+                continue;
+            }
+            if (recoveryResolution.IsResolved(identity) && recoveryResolution.ContentAgrees(source, identity))
+            {
+                resolved++;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                AIrhythmDataState.WriteDeveloperLog($"RECOVERY_CONTENT_RESOLVED station={source.ServiceName} programme={source.ProgramTitle} scheduled={source.ScheduledStartTime:yyyy-MM-dd HH:mm} reason=verified_clean");
+#endif
+                continue;
+            }
+            pending.Add(source);
+            candidates.Add((source, identity));
+        }
+        // Separate conflicting editions before choosing one representative per content.
+        // The EPG is consulted only after clean-recording resolution has finished.
+        if (candidates.Any(x => x.Key.Form == "standalone"))
+            recoveryResolution.LearnAirings(pending, programmes);
+        foreach (var (source, keyBeforeOffers) in candidates)
+        {
+            var identity = recoveryResolution.OfferSource(source, keyBeforeOffers);
+            if (identity.Form == "standalone" && !unresolvedIssues.ContainsKey(identity))
+            {
+                var key = (identity.CompleteTitle, identity.SeasonNumber);
+                if (!pendingByTitle.TryGetValue(key, out var bucket)) pendingByTitle[key] = bucket = new();
+                var equivalent = bucket.Where(x => RecoveryResolutionIndex.Equivalent(x, identity)).Take(2).ToArray();
+                if (equivalent.Length == 1) identity = equivalent[0];
+                else bucket.Add(identity);
+            }
+            var started = source.ScheduledStartTime == default ? source.Start : source.ScheduledStartTime;
+            var failed = AIrhythmRecoveryEvidencePolicy.IsFailure(source);
+            var severity = failed ? long.MaxValue / 4 : AIrhythmRecoveryEvidencePolicy.QualitySeverity(source);
+            if (!unresolvedIssues.TryGetValue(identity, out var previous) || started > previous.BroadcastStart
+                || (started == previous.BroadcastStart && severity > previous.Severity))
+                unresolvedIssues[identity] = new RecoveryIssue(source, started, failed, severity);
+        }
+        var offers = new List<RecoveryOffer>();
+        var unmatched = new List<(AIrhythmRecoveryBroadcastIdentity, TvAirProgramEventDto)>();
+        if (unresolvedIssues.Count > 0)
+        {
+            // Reject only impossible identities. The canonical parser still checks
+            // series, season, length, descriptions and the current time.
+            var numbers = unresolvedIssues.Keys.Where(x => x.Form is "series" or "exact_episode")
+                .Select(x => x.EpisodeNumber).ToHashSet();
+            // Only a declared single episode or a verified member of an explicit
+            // range can use a title span. Keep this offer index separate from the
+            // authoritative clean-recording history.
+            var episodeTitles = new Dictionary<(int Season, int Number, string Text),
+                HashSet<AIrhythmRecoveryBroadcastIdentity>>();
+            foreach (var (sourceKey, issue) in unresolvedIssues)
+            {
+                if (sourceKey.Form != "series") continue;
+                foreach (var part in EpisodeTitleParts(issue.Source.ProgramTitle, sourceKey))
+                {
+                    var key = (sourceKey.SeasonNumber, sourceKey.EpisodeNumber, part);
+                    if (!episodeTitles.TryGetValue(key, out var matches)) episodeTitles[key] = matches = new();
+                    matches.Add(sourceKey);
+                }
+            }
+
+            void MatchOffer(AIrhythmRecoveryBroadcastIdentity target, TvAirProgramEventDto airing)
+            {
+                if (unresolvedIssues.ContainsKey(target) || target.Form != "series")
+                {
+                    AddOffer(target, airing);
+                    return;
+                }
+                AIrhythmRecoveryBroadcastIdentity? unique = null;
+                foreach (var part in EpisodeTitleParts(airing.Title, target))
+                {
+                    if (!episodeTitles.TryGetValue((target.SeasonNumber, target.EpisodeNumber, part), out var matches))
+                        continue;
+                    foreach (var sourceKey in matches)
+                    {
+                        // A shared fragment of two unrelated titles cannot justify a match.
+                        if (part != target.Work && part != sourceKey.Work) continue;
+                        if (unique.HasValue && unique.Value != sourceKey) return;
+                        unique = sourceKey;
+                    }
+                }
+                if (unique.HasValue) AddOffer(unique.Value, airing);
+                else if (numbers.Contains(target.EpisodeNumber) && !AIrhythmDataState.ReadRecoveryRange(airing.Title).HasValue)
+                    unmatched.Add((target, airing));
+            }
+            var films = unresolvedIssues.Keys.Where(x => x.Form == "film")
+                .Select(x => x.CompleteTitle).ToHashSet(StringComparer.Ordinal);
+            var standalone = unresolvedIssues.Keys.Where(x => x.Form == "standalone")
+                .ToLookup(x => (x.CompleteTitle, x.SeasonNumber));
+            var standaloneTitles = standalone.Select(x => x.Key.CompleteTitle).ToHashSet(StringComparer.Ordinal);
+
+
+            bool CanContribute(string title)
+            {
+                if (string.IsNullOrWhiteSpace(title)) return false;
+                if (!HasRecoverySyntax(title))
+                    return (standaloneTitles.Count > 0 && standaloneTitles.Contains(StandaloneTitleKey(title)))
+                        || (films.Count > 0 && films.Contains(RecoveryFilmTitle(title)));
+                if (numbers.Count == 0) return false;
+                if (AIrhythmDataState.TryRecoveryEpisodeKey(title, out var key)
+                    && int.TryParse(key.AsSpan(key.LastIndexOf('#') + 1), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out var number) && numbers.Contains(number)) return true;
+                if (AIrhythmDataState.TryRecoveryMultiEpisodeRange(title, out _, out var first, out var last))
+                    for (var part = first; part <= last; part++) if (numbers.Contains(part)) return true;
+                return false;
+            }
+            foreach (var eventRow in programmes)
+            {
+                if (eventRow.Start <= now || !CanContribute(eventRow.Title)) continue;
+                if (recoveryResolution.TryEventIdentity(eventRow, out var identity))
+                {
+                    if (!unresolvedIssues.ContainsKey(identity) && identity.Form == "standalone")
+                    {
+                        var possible = standalone[(identity.CompleteTitle, identity.SeasonNumber)].Where(x => recoveryResolution.CanMatchOffer(x, identity)).Take(2).ToArray();
+                        if (possible.Length != 1) continue;
+                        identity = possible[0];
+                    }
+                    MatchOffer(identity, eventRow);
+                }
+                else if (AIrhythmDataState.TryRecoveryMultiEpisodeRange(eventRow.Title, out _, out _, out _))
+                {
+                    foreach (var part in recoveryResolution.RangeIdentities(eventRow.Title, ServiceIdentityOf(eventRow), eventRow.Genre, numbers))
+                        MatchOffer(part, eventRow);
+                }
+            }
+        }
+        return new RecoveryProjection(pending.ToArray(), offers.ToArray(), unresolvedIssues.Count, resolved, deferred)
+        {
+            Issues = unresolvedIssues, Unmatched = unmatched,
+            FilmGuide = unresolvedIssues.Keys.Any(key => key.Form == "film") ? programmes : Array.Empty<TvAirProgramEventDto>()
+        };
+
+        void AddOffer(AIrhythmRecoveryBroadcastIdentity identity, TvAirProgramEventDto eventRow)
+        {
+            if (unresolvedIssues.TryGetValue(identity, out var issue)
+                && AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart, eventRow.Start, now))
+                offers.Add(new RecoveryOffer(identity, issue, eventRow));
+        }
+    }
+
+    // Join offers only. No learned spelling can certify a clean recording.
+    private static void AddQuotedFilmOffers(RecoveryProjection plan, AIrhythmEvidenceIdentityContext context,
+        DateTimeOffset now, List<RecoveryOffer> offers)
+    {
+        if (plan.FilmGuide.Count == 0 || !context.QuoteRoles.HasFrames) return;
+        static bool HasEditionTag(string title) => title.IndexOfAny(['[', '［']) >= 0
+            && RecoveryEditionText(title) != AIrhythmDataState.RecoveryText(title);
+        var sources = new Dictionary<string, AIrhythmRecoveryBroadcastIdentity?>(StringComparer.Ordinal);
+        var projected = new HashSet<AIrhythmRecoveryBroadcastIdentity>();
+        foreach (var (key, issue) in plan.Issues)
+        {
+            if (key.Form != "film") continue;
+            var title = issue.Source.ProgramTitle;
+            if (HasEditionTag(title)) continue;
+            var head = context.QuoteRoles.Head(title);
+            if (head is not null) projected.Add(key);
+            var label = head ?? StripNonIdentityBroadcastAnnotations(title).Trim();
+            if (label.Length > 0 && !sources.TryAdd(label, key)) sources[label] = null;
+        }
+        if (sources.Count == 0) return;
+        var used = offers.Select(x => EventIdentityOf(x.Event)).ToHashSet();
+        foreach (var airing in plan.FilmGuide)
+        {
+            if (airing.Start <= now || string.IsNullOrWhiteSpace(airing.Title)
+                || !IsFilmGenre(airing.Genre) || HasEditionTag(airing.Title)) continue;
+            var head = context.QuoteRoles.Head(airing.Title);
+            if (head is null && projected.Count == 0) continue;
+            var label = head ?? StripNonIdentityBroadcastAnnotations(airing.Title).Trim();
+            if (!sources.TryGetValue(label, out var candidate) || candidate is not { } id
+                || (head is null && !projected.Contains(id))) continue;
+            var issue = plan.Issues[id];
+            if (!AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart, airing.Start, now)
+                || !TryCanonicalRecoveryBroadcastIdentity(airing.Title, airing.Genre, ServiceIdentityOf(airing),
+                    context, out var target, airing.DurationSeconds) || target.Form != "film"
+                || !used.Add(EventIdentityOf(airing))) continue;
+            offers.Add(new RecoveryOffer(id, issue, airing));
+        }
+    }
+
+    // The strict plan is immutable and is the only authority on clean recordings.
+    // Bind only the already filtered, unmatched airings after the current learner pass.
+    internal static RecoveryProjection ApplySharedIdentity(RecoveryProjection plan,
+        AIrhythmEvidenceIdentityContext context, DateTimeOffset now)
+    {
+        var unresolvedIssues = plan.Issues;
+        var offers = plan.Offers.Where(x => x.Event.Start > now).ToList();
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        var exactCount = offers.Count;
+        var coveredAtEntry = offers.Select(x => x.Identity).ToHashSet();
+        int protectedSources = 0, insufficientSources = 0, otherRejected = 0, alreadyCovered = 0;
+        int seriesSources = 0, supportedSources = 0, eligibleAirings = 0, workHits = 0;
+        int ambiguousHits = 0, rejectedEvidence = 0, rawConflicts = 0, completePairs = 0, timingRejected = 0;
+#endif
+        AddQuotedFilmOffers(plan, context, now, offers);
+        if (plan.Unmatched.Count > 0 && context.WorkAliases is WorkAliasTable table
+            && table.Boundaries.HasEpisodeEvidence)
+        {
+            var sources = new Dictionary<(string Work, int Season, int Number),
+                AIrhythmRecoveryBroadcastIdentity?>();
+            var episodes = new HashSet<(int Season, int Number)>();
+            foreach (var (id, issue) in unresolvedIssues)
+            {
+                if (id.Form != "series") continue;
+                var facts = CanonicalEvidenceFacts(issue.Source, context);
+                var decision = SharedEpisodeStatus(id, facts);
+                var agrees = decision == EpisodeDecision.Verified;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                seriesSources++;
+                if (agrees) supportedSources++;
+                else
+                {
+                    if (decision is EpisodeDecision.ProtectedEdition or EpisodeDecision.Film) protectedSources++;
+                    else if (decision == EpisodeDecision.NoBoundary) insufficientSources++;
+                    else otherRejected++;
+                    bool hasOffer = coveredAtEntry.Contains(id);
+                    if (hasOffer) alreadyCovered++;
+                    if (seriesSources - supportedSources <= 40)
+                    {
+                        var row = issue.Source;
+                        AIrhythmDataState.WriteDeveloperLog($"SHARED_SOURCE_REVIEW station={row.ServiceName} start={issue.BroadcastStart:O} raw={row.ProgramTitle} genre={row.Genre} reason={decision} existingOffer={hasOffer} sourceWork={id.Work} classifiedWork={facts.WorkKey} season={id.SeasonNumber} episode={id.EpisodeNumber} evidenceSeason={facts.Proof.Season} evidenceEpisode={facts.Proof.Episode} samples={facts.Proof.Samples} confirmed={facts.Proof.Confirmed}");
+                    }
+                }
+                if (table.Boundaries.Facts.ContainsKey(facts))
+                    table.Boundaries.Recovery[facts] = agrees ? "source" : decision.ToString();
+#endif
+                if (!agrees) continue;
+                episodes.Add((id.SeasonNumber, id.EpisodeNumber));
+                var key = (facts.WorkKey, id.SeasonNumber, id.EpisodeNumber);
+                if (!sources.TryAdd(key, id)) sources[key] = null;
+            }
+            foreach (var (id, airing) in plan.Unmatched)
+            {
+                if (sources.Count == 0) break;
+                if (airing.Start <= now || !episodes.Contains((id.SeasonNumber, id.EpisodeNumber))) continue;
+                var facts = CanonicalEvidenceFacts(airing, context);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                eligibleAirings++;
+                void Trace(string stage)
+                {
+                    if (table.Boundaries.Facts.ContainsKey(facts)) table.Boundaries.Recovery[facts] = stage;
+                }
+#endif
+                if (!sources.TryGetValue((facts.WorkKey, id.SeasonNumber, id.EpisodeNumber), out var source))
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    Trace("different_work");
+#endif
+                    continue;
+                }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                workHits++;
+#endif
+                if (!source.HasValue)
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    ambiguousHits++;
+                    Trace("ambiguous");
+#endif
+                    continue;
+                }
+                var airingDecision = SharedEpisodeStatus(id, facts);
+                if (airingDecision != EpisodeDecision.Verified)
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    rejectedEvidence++;
+                    Trace(airingDecision.ToString());
+#endif
+                    continue;
+                }
+                var issue = unresolvedIssues[source.Value];
+                var sourceProof = CanonicalEvidenceFacts(issue.Source, context).Proof;
+                if (sourceProof.LiteralTitle is { } original && facts.Proof.LiteralTitle is { } observed
+                    && !string.Equals(original, observed, StringComparison.Ordinal))
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    rawConflicts++;
+                    Trace("literal_conflict");
+#endif
+                    continue;
+                }
+                if (facts.Proof.RequiresExactMatch && sourceProof.RequiresExactMatch)
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    completePairs++;
+                    Trace("both_direct");
+#endif
+                    continue;
+                }
+                if (!AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart, airing.Start, now))
+                {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    timingRejected++;
+                    Trace("not_later");
+#endif
+                    continue;
+                }
+                offers.Add(new RecoveryOffer(source.Value, issue, airing));
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                Trace("offered");
+#endif
+            }
+        }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        AIrhythmDataState.WriteDeveloperLog($"SHARED_RECOVERY_JOIN existingOffers={exactCount} unresolved={unresolvedIssues.Count} evaluatedSeries={seriesSources} verifiedSources={supportedSources} protectedSources={protectedSources} missingBoundary={insufficientSources} conflictingSources={otherRejected} rejectedWithOffer={alreadyCovered} unmatched={plan.Unmatched.Count} eligibleAirings={eligibleAirings} workHits={workHits} ambiguous={ambiguousHits} episodeRejected={rejectedEvidence} literalConflict={rawConflicts} bothDirect={completePairs} notLater={timingRejected} added={offers.Count-exactCount}");
+        var model = (context.WorkAliases as WorkAliasTable)?.Boundaries;
+        AIrhythmDataState.WriteDeveloperLog($"SHARED_BOUNDARY_VALIDATION literalRoots={model?.Literals.Count ?? 0} literalMatches={model?.LiteralMatches ?? 0} titleRoots={model?.Titles.Count ?? 0} wholeEpisodeRoots={model?.Whole.Count ?? 0} {model?.PairReport} pairedRoots={model?.PairedRoots ?? 0} pairedSpellings={model?.PairedCount ?? 0} variantEpisodeRoots={model?.Episodes.Count ?? 0} validatedVariants={model?.Episodes.Values.Count(x => x.Validated) ?? 0} wholeObservations={model?.Whole.Values.Sum(x => x.Samples) ?? 0} directEventUses={context.ProgramFacts.Values.Count(x => x.Proof is { Direct: true, Validated: true })} directRecordingUses={context.HistoryFacts.Values.Count(x => x.Proof is { Direct: true, Validated: true })} conflicts={model?.Conflicts.Count ?? 0} unmatchedAirings={plan.Unmatched.Count} learnedOffers={offers.Count - exactCount} cleanMutation=False");
+        var covered = offers.Select(x => x.Identity).ToHashSet();
+        var missing = unresolvedIssues.Where(pair => !covered.Contains(pair.Key)).ToArray();
+        AIrhythmDataState.WriteDeveloperLog($"RECOVERY_CONTENT_COVERAGE attempts={plan.Pending.Length + plan.Resolved} pendingAttempts={plan.Pending.Length} unresolvedContents={unresolvedIssues.Count} offeredContents={covered.Count} withoutOffer={missing.Length} deferredAttempts={plan.Deferred} distinctBroadcasts={offers.Select(x => EventIdentityOf(x.Event)).Distinct().Count()}");
+        foreach (var pair in missing.Take(40))
+        {
+            var issue = pair.Value;
+            AIrhythmDataState.WriteDeveloperLog($"RECOVERY_WITHOUT_OFFER station={issue.Source.ServiceName} programme={issue.Source.ProgramTitle} scheduled={issue.BroadcastStart:O} genre={issue.Source.Genre} form={pair.Key.Form} season={pair.Key.SeasonNumber} episode={pair.Key.EpisodeNumber} result=no_verified_future_match");
+        }
+#endif
+        return plan with { Offers = offers.ToArray(), FilmGuide = Array.Empty<TvAirProgramEventDto>(), Unmatched = Array.Empty<(AIrhythmRecoveryBroadcastIdentity, TvAirProgramEventDto)>() };
+    }
+
+    private enum EpisodeDecision
+    {
+        Verified, NotSeries, ProtectedEdition, Film, NoBoundary, SeasonMismatch, EpisodeMismatch, WorkMismatch
+    }
+
+    // Classification is identical for defective recordings and future airings.
+    // A missing proof has default season/episode values, never a positive mismatch.
+    private static EpisodeDecision SharedEpisodeStatus(AIrhythmRecoveryBroadcastIdentity id, AIrhythmCanonicalEvidenceFacts facts)
+    {
+        if (id.Form != "series") return EpisodeDecision.NotSeries;
+        if (ProtectedEditionKey(id.Work) || ProtectedEditionKey(facts.WorkKey)) return EpisodeDecision.ProtectedEdition;
+        if (IsFilmGenre(facts.GenreKey)) return EpisodeDecision.Film;
+        var proof = facts.Proof;
+        if (!proof.Validated || proof.Episode <= 0) return EpisodeDecision.NoBoundary;
+        if (proof.Season != id.SeasonNumber) return EpisodeDecision.SeasonMismatch;
+        if (proof.Episode != id.EpisodeNumber) return EpisodeDecision.EpisodeMismatch;
+        return proof.Root == facts.WorkKey ? EpisodeDecision.Verified : EpisodeDecision.WorkMismatch;
+    }
+
+    private static IEnumerable<string> EpisodeTitleParts(string? raw, AIrhythmRecoveryBroadcastIdentity identity)
+    {
+        yield return identity.Work;
+        if (string.IsNullOrWhiteSpace(raw) || ProtectedEditionKey(identity.Work)) yield break;
+        string stem;
+        if (AIrhythmDataState.ReadRecoveryRange(raw) is { } range)
+            stem = range.TitleStem;
+        else
+        {
+            var text = StripNonIdentityBroadcastAnnotations(AIrhythmDataState.RecoveryText(raw));
+            var marker = Regex.Match(text, AIrhythmDataState.RecoveryEpisodeMarkerPattern,
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (!marker.Success) yield break;
+            stem = text[..marker.Index].Trim();
+        }
+        if (stem.Length == 0 || EditionInTail.IsMatch(stem)) yield break;
+        var sample = ExtractTitleSpans(stem);
+        if (sample.ProjectOnly || sample.Work != identity.Work) yield break;
+        foreach (var part in sample.Parts) yield return part;
+    }
+
     private const int RecoveryPageSize = 6;
 
     internal static (int Page, int PageCount, int Offset, int Count) RecoveryPageBounds(int total, string? requested)
@@ -12,6 +401,54 @@ internal static partial class AIrhythmRecommendationEngine
             ? Math.Clamp(parsed, 1, pageCount) : 1;
         var offset = (page - 1) * RecoveryPageSize;
         return (page, pageCount, offset, Math.Min(RecoveryPageSize, total - offset));
+    }
+
+    // Each containment must include the shorter key's prefix somewhere in the
+    // longer one. Only WorkMatches can accept a non-exact pair.
+    private sealed class DiscoveryWorkIndex
+    {
+        private readonly HashSet<string> exact = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<string>> prefixes = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<string>> windows = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> supplementary = new();
+
+        private static void Add(Dictionary<string, List<string>> map, string key, string value)
+        {
+            if (!map.TryGetValue(key, out var bucket)) map.Add(key, bucket = new List<string>());
+            if (bucket.Count == 0 || !ReferenceEquals(bucket[^1], value)) bucket.Add(value);
+        }
+
+        internal DiscoveryWorkIndex(IEnumerable<string> works)
+        {
+            foreach (var work in works)
+            {
+                if (!exact.Add(work) || work.Length < MinimumRelatedWorkLength) continue;
+                // Never split a surrogate pair when comparing case-insensitive keys.
+                if (work.Any(char.IsSurrogate)) { supplementary.Add(work); continue; }
+                Add(prefixes, work[..3], work);
+                for (var i = 0; i <= work.Length - MinimumRelatedWorkLength; i++)
+                    Add(windows, work.Substring(i, 3), work);
+            }
+        }
+
+        internal bool ContainsExact(string work) => exact.Contains(work);
+
+        internal bool Matches(string work)
+        {
+            if (ContainsExact(work)) return true;
+            if (work.Length < MinimumRelatedWorkLength) return false;
+            if (work.Any(char.IsSurrogate)) return exact.Any(other => WorkMatches(other, work));
+            foreach (var other in supplementary)
+                if (WorkMatches(other, work)) return true;
+            if (windows.TryGetValue(work[..3], out var longer))
+                foreach (var other in longer)
+                    if (other.Length > work.Length && WorkMatches(other, work)) return true;
+            for (var i = 0; i <= work.Length - MinimumRelatedWorkLength; i++)
+                if (prefixes.TryGetValue(work.Substring(i, 3), out var shorter))
+                    foreach (var other in shorter)
+                        if (other.Length < work.Length && WorkMatches(other, work)) return true;
+            return false;
+        }
     }
 
     private static string BuildDiscovery(
@@ -55,8 +492,8 @@ internal static partial class AIrhythmRecommendationEngine
         bool ContainsAny(string text, params string[] markers)
             => markers.Any(x => text.Contains(x, StringComparison.OrdinalIgnoreCase));
 
-        bool WorkSetContains(IReadOnlyList<string> works, string candidate)
-            => works.Any(x => string.Equals(x, candidate, StringComparison.OrdinalIgnoreCase) || WorkMatches(x, candidate));
+        var knownIndex = new DiscoveryWorkIndex(recordedWorks.Concat(reservedWorks).Concat(automatedWorks));
+        var interestIndex = new DiscoveryWorkIndex(interestWorks);
 
         // 保存・読込 — A render owns one immutable recommendation population. All shelf objectives and diagnostics
         // use this one evidence projection; no cross-render or persisted cache.
@@ -112,15 +549,13 @@ internal static partial class AIrhythmRecommendationEngine
         {
             var work = item.SeriesKey;
             if (work.Length == 0) return 0.0d;
-            if (recorded.Contains(work) || reserved.Contains(work)) return 1.0d;
-            if (automatedWorks.Contains(work, StringComparer.OrdinalIgnoreCase)) return 1.0d;
+            if (knownIndex.ContainsExact(work)) return 1.0d;
             if (IsTrackedByKeywordRule(item)) return 1.0d;
             // 録画実績・復旧 — Fuzzy relations depend only on the canonical Work key and this render's captured
             // recording/reservation/interest population, never on an event.
             if (fuzzyKnownnessByWork.TryGetValue(work, out var related)) return related;
-            related = WorkSetContains(recordedWorks, work) || WorkSetContains(reservedWorks, work)
-                || WorkSetContains(automatedWorks, work) ? 0.90d
-                : WorkSetContains(interestWorks, work) ? 0.85d : 0.0d;
+            related = knownIndex.Matches(work) ? 0.90d
+                : interestIndex.Matches(work) ? 0.85d : 0.0d;
             fuzzyKnownnessByWork.Add(work, related);
             return related;
         }
@@ -131,10 +566,10 @@ internal static partial class AIrhythmRecommendationEngine
             .GroupBy(x => x)
             .ToDictionary(x => x.Key, x => x.Count());
         var maxServiceCount = Math.Max(1, serviceCounts.Values.DefaultIfEmpty(0).Max());
-        var genreCounts = preferenceRecordings.Select(x => RecommendationGenreFamily(CanonicalEvidenceFacts(x, identityContext).GenreKey))
+        var genreCounts = preferenceRecordings.Select(x => RawGenre(CanonicalEvidenceFacts(x, identityContext).GenreKey))
             .Where(x => x.Length > 0)
-            .GroupBy(x => x, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(x => x.Key, x => x.Count(), StringComparer.OrdinalIgnoreCase);
+            .GroupBy(x => x, StringComparer.Ordinal)
+            .ToDictionary(x => x.Key, x => x.Count(), StringComparer.Ordinal);
         var maxGenreCount = Math.Max(1, genreCounts.Values.DefaultIfEmpty(0).Max());
 
         double ServiceNovelty(AIrhythmRecommendation item)
@@ -188,7 +623,7 @@ internal static partial class AIrhythmRecommendationEngine
         double LearnedFit(AIrhythmRecommendation item)
         {
             var maturity = Math.Clamp(item.LearnedUserModelMaturity, 0.0d, 1.0d);
-            var populationFit = Math.Clamp((item.DeviationRawScore + 2.5d) / 5.0d, 0.0d, 1.0d);
+            var populationFit = item.PopulationFit;
             return Math.Clamp(
                 item.LearnedUserAffinity * maturity
                 + populationFit * (1.0d - maturity),
@@ -257,7 +692,7 @@ internal static partial class AIrhythmRecommendationEngine
         string CandidateGenre(AIrhythmRecommendation item)
         {
             if (candidateGenres.TryGetValue(item, out var genre)) return genre;
-            genre = RecommendationGenreFamily(item.Genre);
+            genre = RawGenre(item.Genre);
             candidateGenres.Add(item, genre);
             return genre;
         }
@@ -362,7 +797,8 @@ internal static partial class AIrhythmRecommendationEngine
                     })
                     .OrderByDescending(x => x.Marginal)
                     .ThenByDescending(x => x.BaseUtility)
-                    .ThenByDescending(x => x.Candidate.Score)
+                    .ThenByDescending(x => x.Candidate.DeviationRawScore)
+                    .ThenByDescending(x => x.Candidate.EvidenceConfidence)
                     .ThenBy(x => x.Candidate.Start)
                     .FirstOrDefault();
                 if (ranked is null) break;
@@ -503,7 +939,7 @@ internal static partial class AIrhythmRecommendationEngine
                 qualityConfidenceSum += item.EvidenceConfidence;
                 qualityRelevanceSum += item.EvidenceRelevance;
                 AIrhythmDataState.WriteDeveloperLog(
-                    $"RECOMMENDATION_QUALITY_SAMPLE shelf={group.Name} station={item.ServiceName} title={item.Title} start={item.Start:yyyy-MM-ddTHH:mm:sszzz} work={item.SeriesKey} knownness={axes.Knownness:0.000} novelty={axes.Novelty:0.000} plausibility={axes.Plausibility:0.000} evidenceConfidence={item.EvidenceConfidence:0.000} evidenceRelevance={item.EvidenceRelevance:0.000} affinity={item.LearnedUserAffinity:0.000} score={item.Score} reasons=[{string.Join(" / ", item.Reasons.Take(2))}] observationOnly=True");
+                    $"RECOMMENDATION_QUALITY_SAMPLE shelf={group.Name} station={item.ServiceName} title={item.Title} start={item.Start:yyyy-MM-ddTHH:mm:sszzz} work={item.SeriesKey} knownness={axes.Knownness:0.000} novelty={axes.Novelty:0.000} plausibility={axes.Plausibility:0.000} evidenceConfidence={item.EvidenceConfidence:0.000} evidenceRelevance={item.EvidenceRelevance:0.000} affinity={item.LearnedUserAffinity:0.000} score={item.Score} populationFit={item.PopulationFit:R} reasons=[{string.Join(" / ", item.Reasons.Take(2))}] observationOnly=True");
             }
             AIrhythmDataState.WriteDeveloperLog(
                 $"RECOMMENDATION_QUALITY_SHELF shelf={group.Name} selected={group.Items.Count} meanConfidence={(group.Items.Count == 0 ? 0.0d : shelfConfidence / group.Items.Count):0.000} meanRelevance={(group.Items.Count == 0 ? 0.0d : shelfRelevance / group.Items.Count):0.000} model=continuous_evidence_actual_cards observationOnly=True");
@@ -516,7 +952,7 @@ internal static partial class AIrhythmRecommendationEngine
         for (var j = i + 1; j < learnedPage.Length; j++)
             pairSimilarities.Add(SemanticSimilarity(learnedPage[i], learnedPage[j]));
         var uniquePageWorks = learnedPage.Select(x => x.SeriesKey).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Count();
-        var uniquePageGenres = learnedPage.Select(CandidateGenre).Where(x => x.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        var uniquePageGenres = learnedPage.Select(CandidateGenre).Where(x => x.Length > 0).Distinct(StringComparer.Ordinal).Count();
         var uniquePageServices = learnedPage.Select(x => x.ServiceName).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         AIrhythmDataState.WriteDeveloperLog(
             $"AI_PAGE_SET_MODEL_SUMMARY selected={learnedPage.Length} uniqueWorks={uniquePageWorks} uniqueGenres={uniquePageGenres} uniqueServices={uniquePageServices} meanPairSimilarity={pairSimilarities.DefaultIfEmpty(0.0d).Average():0.000} maxPairSimilarity={pairSimilarities.DefaultIfEmpty(0.0d).Max():0.000} meanLearnedAffinity={learnedPage.Select(x => x.LearnedUserAffinity).DefaultIfEmpty(0.0d).Average():0.000} objective=shelf_specific_learned_utility_x_semantic_marginal_value features=work+genre+terms+service modelMaturity={learnedPage.Select(x => x.LearnedUserModelMaturity).DefaultIfEmpty(0.0d).Max():0.000} renderingDoesNotTeach=True titleSpecificRules=False");
@@ -567,49 +1003,6 @@ internal static partial class AIrhythmRecommendationEngine
             .Select(x => new AIrhythmRecommendation(x.ProgramTitle, x.ServiceName, string.Empty, "録画中", x.Start, 0, new[] { $"{x.TunerName}で録画中", $"終了予定 {x.ScheduledEnd:HH:mm}" }, CanonicalWorkKey(x.ProgramTitle, new AIrhythmServiceIdentity(x.NetworkId, x.TransportStreamId, x.ServiceId), identityContext, x.Start), null))
             .Take(6).ToArray();
 
-        // 録画実績・復旧 — This shelf is a factual repair offer, not a preference score or a fuzzy Work search.
-        // Every route shares the same strict broadcast identity. An unnumbered work is service- and
-        // duration-bound; learning or a fuzzy title match never substitutes for recovery evidence.
-        var recoveryResolution = new RecoveryResolutionIndex(
-            snapshot.RecoveryCleanHistory ?? Array.Empty<TvAirRecordingHistoryDto>(), identityContext);
-
-        var unresolvedIssues = new Dictionary<AIrhythmRecoveryBroadcastIdentity,
-            (TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart, bool Failure, long Severity)>();
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        var rejectedIdentity = 0;
-#endif
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        var alreadyReplaced = 0;
-#endif
-        foreach (var source in snapshot.RecoveryHistory)
-        {
-            if (!AIrhythmRecoveryEvidencePolicy.IsDefective(source)) continue;
-            var failed = AIrhythmRecoveryEvidencePolicy.IsFailure(source);
-            if (!recoveryResolution.TryIdentity(source, out var identity))
-            {
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                rejectedIdentity++;
-#endif
-                continue;
-            }
-            var started = source.ScheduledStartTime == default ? source.Start : source.ScheduledStartTime;
-            if (recoveryResolution.IsResolved(identity))
-            {
-#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                alreadyReplaced++;
-#endif
-                continue;
-            }
-            var severity = failed ? long.MaxValue / 4 : AIrhythmRecoveryEvidencePolicy.QualitySeverity(source);
-            if (!unresolvedIssues.TryGetValue(identity, out var previous)
-                || started > previous.BroadcastStart
-                || (started == previous.BroadcastStart && severity > previous.Severity))
-                unresolvedIssues[identity] = (source, started, failed, severity);
-        }
-
-        // Match factual recovery against *all* future EPG occurrences. Recommendation scoring,
-        // user exclusions, candidate de-duplication and positive-learning origin are not
-        // allowed to remove the one future episode which is actually repairable.
         var scoredByEvent = new Dictionary<AIrhythmEventIdentity, AIrhythmRecommendation>();
         foreach (var recommendation in allRecommendations)
             if (recommendation.EventIdentity is { } scoredIdentity)
@@ -617,13 +1010,13 @@ internal static partial class AIrhythmRecommendationEngine
         var candidateMatches = new Dictionary<AIrhythmRecoveryBroadcastIdentity,
             (AIrhythmRecommendation Item, TvAirRecordingHistoryDto Source, DateTimeOffset BroadcastStart,
                 bool Failure, long Severity)>();
-        foreach (var eventRow in snapshot.Events)
+        var plan = ApplySharedIdentity(snapshot.RecoveryPlan ?? RecoveryProjection.Empty, identityContext, now);
+        foreach (var offer in plan.Offers)
         {
-            if (!recoveryResolution.TryEventIdentity(eventRow, out var identity)
-                || !unresolvedIssues.TryGetValue(identity, out var issue)
-                || !AIrhythmRecoveryEvidencePolicy.IsLaterFutureBroadcast(issue.BroadcastStart,
-                    eventRow.Start, now))
-                continue;
+            var eventRow = offer.Event;
+            if (eventRow.Start <= now) continue;
+            var identity = offer.Identity;
+            var issue = offer.Issue;
             var eventIdentity = EventIdentityOf(eventRow);
             // A scored presentation may be reused, but is never required for factual recovery.
             var item = scoredByEvent.TryGetValue(eventIdentity, out var scored)
@@ -643,6 +1036,7 @@ internal static partial class AIrhythmRecommendationEngine
             .ThenBy(x => x.Item.Start)
             .ThenBy(x => x.Item.ServiceName, StringComparer.Ordinal)
             .ThenBy(x => x.Item.Title, StringComparer.Ordinal)
+            .DistinctBy(x => x.Item.EventIdentity)
             .ToArray();
         var recovery = selectedRecovery
             .Select(x => x.Item with { Reasons = x.Failure
@@ -653,15 +1047,15 @@ internal static partial class AIrhythmRecommendationEngine
         context.RequestQuery.TryGetValue("recoveryPage", out var diagnosticPageRequest);
         var diagnosticPage = RecoveryPageBounds(recovery.Length, diagnosticPageRequest);
         AIrhythmDataState.WriteDeveloperLog(
-            $"RECOVERY_SHELF_VERIFICATION history={snapshot.RecoveryHistory.Count} unresolved={unresolvedIssues.Count}"
-            + $" identityDeferred={rejectedIdentity} cleanReplacement={alreadyReplaced} candidateMatches={candidateMatches.Count} selected={recovery.Length} visible={diagnosticPage.Count} page={diagnosticPage.Page}/{diagnosticPage.PageCount}"
-            + " policy=canonical_episode_exact_film_or_service_duration_bound_standalone any_verified_clean_resolves later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
+            $"RECOVERY_SHELF_VERIFICATION history={snapshot.RecoveryHistory.Count} unresolved={plan.Unresolved}"
+            + $" identityDeferred={plan.Deferred} cleanReplacement={plan.Resolved} candidateMatches={candidateMatches.Count} selected={recovery.Length} visible={diagnosticPage.Count} page={diagnosticPage.Page}/{diagnosticPage.PageCount}"
+            + " policy=recording_evidence_before_epg any_verified_clean_resolves later_broadcast_only fuzzyWork=False learningMutation=False storageMutation=False reservationMutation=False");
         foreach (var row in selectedRecovery.Skip(diagnosticPage.Offset).Take(diagnosticPage.Count))
             AIrhythmDataState.WriteDeveloperLog(
                 $"RECOVERY_SHELF_MATCH sourceStation={row.Source.ServiceName} sourceProgramme={row.Source.ProgramTitle}"
                 + $" sourceStart={row.BroadcastStart:yyyy-MM-dd HH:mm} candidateStation={row.Item.ServiceName}"
                 + $" candidateProgramme={row.Item.Title} candidateStart={row.Item.Start:yyyy-MM-dd HH:mm}"
-                + $" cause={(row.Failure ? "failed" : "quality")} evidence=strict_recovery_broadcast_key");
+                + $" cause={(row.Failure ? "failed" : "quality")} range={AIrhythmDataState.ReadRecoveryRange(row.Item.Title).HasValue} evidence=verified_offer");
 #endif
 
         return string.Concat(

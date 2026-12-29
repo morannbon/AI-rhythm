@@ -10,7 +10,7 @@ internal sealed record AIrhythmRecoveryAttempt(
     bool? Succeeded = null, bool? ResultFinalized = null,
     string QualityCompleteness = "", string Genre = "",
     string ReservationId = "", string RecordingId = "",
-    long? TargetServiceScrambleCount = null);
+    long? TargetServiceScrambleCount = null, bool ArchiveOwned = false);
 
 // 録画実績・復旧 — One factual admission policy for durable recording recovery evidence,
 // the snapshot and the discovery shelf. Cancellation is not a failed recording.
@@ -176,7 +176,16 @@ internal sealed record AIrhythmRecordingFact(
     string ReservationSource = "",
     bool? Succeeded = null,
     long? TargetServiceScrambleCount = null,
-    DateTimeOffset? ReservationCreatedAt = null);
+    DateTimeOffset? ReservationCreatedAt = null,
+    string? Summary = null, string? Detail = null, string? ExtendedItems = null, bool ArchiveOwned = false)
+{
+    // Only the original monthly record is serialized. Derived fields are reconstructed on load.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal ArchivedProgramme? Archive { get; init; }
+}
+
+internal sealed record ArchivedProgramme(bool HasSummary, bool HasDetail, bool HasExtended,
+    string DescriptionGenre, IReadOnlyList<string> Contributors);
 
 internal sealed record NormalizationLearnerLongTermSignal(
     string HypothesisKey,

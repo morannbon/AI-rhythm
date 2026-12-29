@@ -2,6 +2,325 @@ namespace AIrhythm.BasicPlugin;
 
 internal static partial class AIrhythmDataState
 {
+    // Keep the first occurrence order of GroupBy, including equal-rank ties.
+    // This order is also used when two observations tie at the ledger limit.
+    private static List<T> BestLearningSignals<T>(IEnumerable<T> source,
+        Func<T, (string Key, string Work, double Confidence, double Fitness)> describe)
+    {
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        var winners = new List<T>();
+        foreach (var item in source)
+        {
+            var row = describe(item);
+            if (string.IsNullOrWhiteSpace(row.Key) || string.IsNullOrWhiteSpace(row.Work)) continue;
+            if (!positions.TryGetValue(row.Key, out var index))
+            {
+                positions.Add(row.Key, winners.Count);
+                winners.Add(item);
+                continue;
+            }
+            var prior = describe(winners[index]);
+            var order = row.Confidence.CompareTo(prior.Confidence);
+            if (order > 0 || (order == 0 && row.Fitness.CompareTo(prior.Fitness) > 0))
+                winners[index] = item;
+        }
+        return winners;
+    }
+
+    // An observation below the active cutoff must survive until its next
+    // independent day. It cannot contribute to the active model by itself.
+    private sealed class PendingLearningRows<T> where T : class
+    {
+        private readonly Dictionary<string, T> previous = new(StringComparer.Ordinal);
+        private readonly Func<T, string> keyOf;
+        private readonly Func<T, string> dateOf;
+        private readonly int limit;
+
+        internal PendingLearningRows(int capacity, Func<T, string> key, Func<T, string> date)
+        {
+            limit = capacity;
+            keyOf = key;
+            dateOf = date;
+        }
+
+        internal void Load(T[]? rows, Dictionary<string, T> active)
+        {
+            if (rows is null) return;
+            foreach (var row in rows)
+            {
+                if (row is null || previous.Count >= limit) break;
+                var key = keyOf(row);
+                if (!string.IsNullOrWhiteSpace(key) && !active.ContainsKey(key)) previous.TryAdd(key, row);
+            }
+        }
+
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        internal int Resumed { get; private set; }
+        internal int Promoted { get; private set; }
+#endif
+        internal void ObserveAgain(string key, Dictionary<string, T> active)
+        {
+            if (!previous.TryGetValue(key, out var row) || !active.TryAdd(key, row)) return;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            Resumed++;
+#endif
+        }
+
+        internal T[] Finish(Dictionary<string, T> all, Dictionary<string, T> active, out bool changed)
+        {
+            if (previous.Count == 0 && ReferenceEquals(all, active))
+            {
+                changed = false;
+                return Array.Empty<T>();
+            }
+            var next = new Dictionary<string, T>(previous, StringComparer.Ordinal);
+            if (!ReferenceEquals(all, active))
+                foreach (var item in all)
+                    if (!active.ContainsKey(item.Key)) next[item.Key] = item.Value;
+            foreach (var key in previous.Keys)
+                if (active.ContainsKey(key))
+                {
+                    next.Remove(key);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                    Promoted++;
+#endif
+                }
+            if (next.Count > limit)
+                next = next.Values.OrderByDescending(dateOf, StringComparer.Ordinal)
+                    .ThenBy(keyOf, StringComparer.Ordinal).Take(limit).ToDictionary(keyOf, StringComparer.Ordinal);
+            changed = NormalizationModelContentChanged(previous, next);
+            return next.Values.ToArray();
+        }
+    }
+
+    private const int BackupItemCharacters = 16 * 1024 * 1024;
+    private const int MaxLearningBytes = 64 * 1024 * 1024;
+    private sealed record LearningEnvelope(string Codec, string Key, int Bytes, string Digest, byte[] Payload);
+
+    private static string PackLearning(string key, byte[] raw)
+    {
+        if (raw.Length == 0 || raw.Length > MaxLearningBytes) throw new InvalidDataException();
+        using var output = new MemoryStream();
+        using (var stream = new System.IO.Compression.BrotliStream(output,
+            System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            stream.Write(raw);
+        var packet = new LearningEnvelope("br1", key, raw.Length, Convert.ToHexString(SHA256.HashData(raw)), output.ToArray());
+        var json = JsonSerializer.Serialize(packet, JsonOptions);
+        if (json.Length > BackupItemCharacters) throw new InvalidDataException("Learning record exceeds backup capacity");
+        return json;
+    }
+
+    private static T DecodeLearning<T>(string key, string json, out bool packed) where T : class
+    {
+        if (json.Length > MaxLearningBytes) throw new InvalidDataException();
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        packed = root.TryGetProperty("codec", out _);
+        if (!packed)
+        {
+            // Validate original documents before a lossless format-only migration.
+            if (!root.TryGetProperty("observations", out var rows) || rows.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("Invalid legacy learning document");
+            return root.Deserialize<T>(JsonOptions) ?? throw new InvalidDataException();
+        }
+        var raw = UnpackLearning(key, root);
+        return JsonSerializer.Deserialize<T>(raw, JsonOptions) ?? throw new InvalidDataException();
+    }
+
+    private static byte[] UnpackLearning(string key, JsonElement root)
+    {
+        var packet = root.Deserialize<LearningEnvelope>(JsonOptions) ?? throw new InvalidDataException();
+        if (packet.Codec != "br1" || packet.Key != key || packet.Bytes <= 0 || packet.Bytes > MaxLearningBytes
+            || packet.Payload is null || packet.Payload.Length == 0) throw new InvalidDataException();
+        var raw = new byte[packet.Bytes];
+        using var decoder = new System.IO.Compression.BrotliDecoder();
+        var status = decoder.Decompress(packet.Payload, raw, out var consumed, out var written);
+        if (status != System.Buffers.OperationStatus.Done || consumed != packet.Payload.Length || written != raw.Length
+            || !string.Equals(Convert.ToHexString(SHA256.HashData(raw)), packet.Digest, StringComparison.Ordinal))
+            throw new InvalidDataException("Damaged learning document");
+        return raw;
+    }
+
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+    private readonly struct LearningStorageRead
+    {
+        private readonly long start;
+        private readonly long bytes;
+
+        public LearningStorageRead()
+        {
+            start = System.Diagnostics.Stopwatch.GetTimestamp();
+            bytes = GC.GetAllocatedBytesForCurrentThread();
+        }
+
+        internal void Complete(string key, bool success)
+        {
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - bytes;
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+            WriteDeveloperLog($"LEARNING_STORAGE_GET key={key} succeeded={success} elapsedMs={elapsed.TotalMilliseconds:0.0} allocatedBytes={allocated} scope=host_call_current_thread");
+        }
+    }
+#endif
+
+    private sealed record LegacyLearning<T>(string Json, T State) where T : class;
+
+    private static void ValidateLearningState<T>(T document) where T : class
+    {
+        var valid = document switch
+        {
+            NormalizationLearnerMemoryState state => state.SchemaVersion == NormalizationLearnerMemorySchemaVersion && state.Observations is not null,
+            NormalizationLearnerLongTermState state => (state.SchemaVersion == 1 || state.SchemaVersion == NormalizationLearnerLongTermSchemaVersion) && state.Observations is not null,
+            NormalizationLearnerHypothesisState state => state.SchemaVersion == NormalizationLearnerHypothesisSchemaVersion && state.Observations is not null,
+            _ => false
+        };
+        if (!valid) throw new InvalidDataException("Unsupported learning schema");
+    }
+
+    private static void CheckLearningBackup(string key, string json)
+    {
+        switch (key)
+        {
+            case NormalizationLearnerStorageKey:
+                ValidateLearningState(DecodeLearning<NormalizationLearnerMemoryState>(key, json, out _)); break;
+            case NormalizationLearnerLongTermStorageKey:
+                ValidateLearningState(DecodeLearning<NormalizationLearnerLongTermState>(key, json, out _)); break;
+            case NormalizationLearnerHypothesisStorageKey:
+                ValidateLearningState(DecodeLearning<NormalizationLearnerHypothesisState>(key, json, out _)); break;
+        }
+    }
+
+    // Read Host Storage on every pass. Keep one decoded generation per runtime
+    // and state type, without retaining a second copy of a large JSON string.
+    private sealed class LearningDocument<T> where T : class
+    {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ITvAirPluginRuntimeContext, LearningDocument<T>> Documents = new();
+        private byte[]? fingerprint;
+        private bool compressed;
+        private T? value;
+        private static byte[] Fingerprint(string json)
+            => SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(json.AsSpan()));
+
+        private static readonly ConditionalLearning<T> Conditional = new();
+        internal static void Clear()
+        {
+            Conditional.Clear();
+            Documents.Clear();
+        }
+
+        internal static bool Save(ITvAirPluginRuntimeContext context, string key, T state, long? revision, string? original = null)
+        {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+            ValidateLearningState(state);
+            var raw = original is null ? JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions)
+                : new UTF8Encoding(false, true).GetBytes(original);
+            var json = PackLearning(key, raw);
+            if (original is not null)
+            {
+                if (!revision.HasValue) throw new InvalidDataException("Missing migration revision");
+                using var check = JsonDocument.Parse(json);
+                if (!raw.AsSpan().SequenceEqual(UnpackLearning(key, check.RootElement)))
+                    throw new InvalidDataException("Learning migration round trip failed");
+            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            var encoded = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+            var written = context.Storage.Set(NormalizationLearnerStorageNamespace, key, json, expectedRevision: revision);
+            var verified = written.Succeeded && string.Equals(written.Value?.Value?.ToString(), json, StringComparison.Ordinal);
+            if (verified)
+            {
+                Conditional.Clear();
+                var entry = Documents.GetValue(context, static _ => new LearningDocument<T>());
+                lock (entry)
+                {
+                    entry.fingerprint = Fingerprint(json);
+                    entry.value = state;
+                    entry.compressed = true;
+                }
+            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            WriteDeveloperLog($"LEARNING_SAVE key={key} migration={original is not null} rawBytes={raw.Length} chars={json.Length} encodeMs={System.Diagnostics.Stopwatch.GetElapsedTime(started, encoded).TotalMilliseconds:0} commitMs={System.Diagnostics.Stopwatch.GetElapsedTime(encoded).TotalMilliseconds:0} succeeded={written.Succeeded} verified={verified}");
+#endif
+            return verified;
+        }
+
+        internal static void Migrate(ITvAirPluginRuntimeContext context, string key,
+            LegacyLearning<T> source, long? revision)
+        {
+            try
+            {
+                // Never reconstruct an unchanged legacy document from model fields.
+                // Preserve unknown fields, ordering, dates and all numeric representations.
+                if (!Save(context, key, source.State, revision, source.Json))
+                    throw new IOException("Migration was not confirmed");
+            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            catch (Exception ex)
+            {
+                WriteDeveloperLog($"LEARNING_MIGRATION key={key} result=UNCONFIRMED type={ex.GetType().Name}");
+            }
+#else
+            catch (Exception) { /* Continue with the validated state. Recheck storage on the next read. */ }
+#endif
+        }
+
+        internal static T? Read(ITvAirPluginRuntimeContext context, string key, out long? revision, out LegacyLearning<T>? legacy)
+        {
+            LegacyLearning<T>? original = null;
+            T Restore(global::TvAIrPlugin.Storage.PluginStorageEntry item)
+            {
+                var json = item.Value?.ToString();
+                if (string.IsNullOrWhiteSpace(json)) throw new InvalidDataException("Unreadable learning document");
+                var decoded = RestoreVerified(context, key, json, out var packed);
+                if (!packed) original = new LegacyLearning<T>(json, decoded);
+                return decoded;
+            }
+
+            try
+            {
+                var value = Conditional.Read(context, NormalizationLearnerStorageNamespace, key,
+                    () => context.Storage.Get(NormalizationLearnerStorageNamespace, key),
+                    Restore, _ => original is null, out revision);
+                if (value is null) Documents.Remove(context);
+                legacy = original;
+                return value;
+            }
+            catch
+            {
+                Documents.Remove(context);
+                throw;
+            }
+        }
+
+        private static T RestoreVerified(ITvAirPluginRuntimeContext context, string key, string json, out bool packed)
+        {
+            var hash = Fingerprint(json);
+            var entry = Documents.GetValue(context, static _ => new LearningDocument<T>());
+            T decoded;
+            bool hit;
+            lock (entry)
+            {
+                hit = entry.value is not null && entry.fingerprint is not null && hash.AsSpan().SequenceEqual(entry.fingerprint);
+                if (hit) decoded = entry.value!;
+                else
+                {
+                    decoded = DecodeLearning<T>(key, json, out var isCompressed);
+                    ValidateLearningState(decoded);
+                    entry.fingerprint = hash;
+                    entry.value = decoded;
+                    entry.compressed = isCompressed;
+                }
+                packed = entry.compressed;
+            }
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            var format = packed ? "br1" : "legacy";
+            WriteDeveloperLog($"LEARNING_READ key={key} chars={json.Length} reused={hit} format={format}");
+#endif
+            return decoded;
+        }
+    }
+
     // A separate additive feature ledger: one vote per independent quoted Work,
     // across sessions and days. Never store an inferred answer or a shortened
     // programme title as its own evidence. Conflicted families count as neither
@@ -151,11 +470,7 @@ internal static partial class AIrhythmDataState
             return Array.Empty<string>();
         try
         {
-            var stored = context.Storage.Get(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey);
-            var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
-            if (string.IsNullOrWhiteSpace(json))
-                return Array.Empty<string>();
-            var state = JsonSerializer.Deserialize<NormalizationLearnerMemoryState>(json, JsonOptions);
+            var state = LearningDocument<NormalizationLearnerMemoryState>.Read(context, NormalizationLearnerStorageKey, out _, out _);
             if (state?.SchemaVersion != NormalizationLearnerMemorySchemaVersion)
                 return Array.Empty<string>();
             return ProjectPersistedNormalizationTitles(state);
@@ -181,7 +496,7 @@ internal static partial class AIrhythmDataState
             .Take(NormalizationLearnerMemoryLimit)
             .ToArray();
 
-    internal static Dictionary<string, int> ObserveNormalizationLearnerTitles(IEnumerable<string> currentComparableTitles,
+    internal static Dictionary<string, int> ObserveNormalizationLearnerTitles(DateOnly observationDate, IEnumerable<string> currentComparableTitles,
         out IReadOnlyList<string>? persistedTitles)
     {
         persistedTitles = null;
@@ -189,40 +504,35 @@ internal static partial class AIrhythmDataState
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
 
-        var today = DateOnly.FromDateTime(DateTime.Now);
-        var todayText = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var todayText = observationDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerMemoryObservation>(StringComparer.Ordinal);
+        var pending = new PendingLearningRows<NormalizationLearnerMemoryObservation>(NormalizationLearnerMemoryLimit, static x => x.ComparableTitle, static x => x.LastObservedDate);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
 #endif
+        var readFailed = false;
+        LegacyLearning<NormalizationLearnerMemoryState>? legacy = null;
+        long? priorRevision = null;
         var schemaMismatch = false;
 
         if (context is not null)
         {
             try
             {
-                var stored = context.Storage.Get(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey);
-                var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
-                if (!string.IsNullOrWhiteSpace(json))
+                var state = LearningDocument<NormalizationLearnerMemoryState>.Read(context, NormalizationLearnerStorageKey, out priorRevision, out legacy);
+                if (state is not null)
                 {
-                    var state = JsonSerializer.Deserialize<NormalizationLearnerMemoryState>(json, JsonOptions);
-                    if (state is not null && state.SchemaVersion == NormalizationLearnerMemorySchemaVersion)
+                    foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerMemoryObservation>())
                     {
-                        foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerMemoryObservation>())
-                        {
-                            if (string.IsNullOrWhiteSpace(item.ComparableTitle) || item.DistinctObservationDays <= 0)
-                                continue;
-                            observations[item.ComparableTitle] = item;
-                        }
+                        if (string.IsNullOrWhiteSpace(item.ComparableTitle) || item.DistinctObservationDays <= 0)
+                            continue;
+                        observations[item.ComparableTitle] = item;
+                    }
+                    pending.Load(state.Pending, observations);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        loaded = observations.Count;
+                    loaded = observations.Count;
 #endif
-                        persistedState = state;
-                    }
-                    else if (state is not null)
-                    {
-                        schemaMismatch = true;
-                    }
+                    persistedState = state;
                 }
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -231,8 +541,9 @@ internal static partial class AIrhythmDataState
             catch (Exception)
             #endif
             {
+                readFailed = true;
                 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=start_fresh_without_production_effect");
+                WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=skip_write");
                 #endif
             }
         }
@@ -245,9 +556,10 @@ internal static partial class AIrhythmDataState
         var changed = false;
         foreach (var title in currentComparableTitles.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal))
         {
+            pending.ObserveAgain(title, observations);
             if (observations.TryGetValue(title, out var existing))
             {
-                if (!string.Equals(existing.LastObservedDate, todayText, StringComparison.Ordinal))
+                if (string.CompareOrdinal(todayText, existing.LastObservedDate) > 0)
                 {
                     observations[title] = existing with
                     {
@@ -264,6 +576,7 @@ internal static partial class AIrhythmDataState
             }
         }
 
+        var considered = observations;
         if (observations.Count > NormalizationLearnerMemoryLimit)
         {
             observations = observations.Values
@@ -279,7 +592,14 @@ internal static partial class AIrhythmDataState
             && !NormalizationModelContentChanged(originalAtCapacity, observations))
             changed = false;
 
-        if (context is not null && (changed || schemaMismatch))
+        var pendingRows = pending.Finish(considered, observations, out var pendingChanged);
+        changed |= pendingChanged;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        WriteDeveloperLog($"LEARNING_CAPACITY key={NormalizationLearnerStorageKey} active={observations.Count} pending={pendingRows.Length} pendingChanged={pendingChanged} day={todayText} resumed={pending.Resumed} promoted={pending.Promoted}");
+#endif
+        if (context is not null && !readFailed && !changed && !schemaMismatch && legacy is not null)
+            LearningDocument<NormalizationLearnerMemoryState>.Migrate(context, NormalizationLearnerStorageKey, legacy, priorRevision);
+        if (context is not null && !readFailed && (changed || schemaMismatch))
         {
             // Do not pass tentative observations to other consumers on a failed commit.
             persistedState = null;
@@ -291,15 +611,13 @@ internal static partial class AIrhythmDataState
                     DateTimeOffset.Now,
                     observations.Values
                         .OrderBy(x => x.ComparableTitle, StringComparer.Ordinal)
-                        .ToArray());
-                var json = JsonSerializer.Serialize(state, JsonOptions);
-                var written = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerStorageKey, json, expectedRevision: null);
-                if (written.Succeeded && string.Equals(written.Value?.Value?.ToString(), json, StringComparison.Ordinal))
-                    persistedState = state;
-                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                if (!written.Succeeded)
-                    WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=WRITE_FAILED loaded={loaded} current={observations.Count} schemaMismatch={schemaMismatch} productionMutation=False");
-                #endif
+                        .ToArray(), pendingRows);
+                var verified = LearningDocument<NormalizationLearnerMemoryState>.Save(context, NormalizationLearnerStorageKey, state, priorRevision);
+                if (verified) persistedState = state;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                if (!verified)
+                    WriteDeveloperLog($"NORMALIZATION_LEARNER_MEMORY result=WRITE_UNVERIFIED loaded={loaded} stored={observations.Count} schemaMismatch={schemaMismatch}");
+#endif
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             catch (Exception ex)
@@ -604,56 +922,52 @@ internal static partial class AIrhythmDataState
     }
 
     internal static Dictionary<string, NormalizationLearnerLongTermSnapshot> ObserveNormalizationLearnerLongTermFeatures(
+        DateOnly observationDate,
         IEnumerable<NormalizationLearnerLongTermSignal> currentSignals)
     {
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
 
-        var todayText = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var todayText = observationDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerLongTermObservation>(StringComparer.Ordinal);
+        var pending = new PendingLearningRows<NormalizationLearnerLongTermObservation>(NormalizationLearnerLongTermLimit, static x => x.HypothesisKey, static x => x.LastObservedDate);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
 #endif
+        var readFailed = false;
+        LegacyLearning<NormalizationLearnerLongTermState>? legacy = null;
+        long? priorRevision = null;
         var schemaMismatch = false;
 
         if (context is not null)
         {
             try
             {
-                var stored = context.Storage.Get(NormalizationLearnerStorageNamespace, NormalizationLearnerLongTermStorageKey);
-                var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
-                if (!string.IsNullOrWhiteSpace(json))
+                var state = LearningDocument<NormalizationLearnerLongTermState>.Read(context, NormalizationLearnerLongTermStorageKey, out priorRevision, out legacy);
+                if (state is not null)
                 {
-                    var state = JsonSerializer.Deserialize<NormalizationLearnerLongTermState>(json, JsonOptions);
-                    if (state is not null && (state.SchemaVersion == NormalizationLearnerLongTermSchemaVersion
-                        || state.SchemaVersion == 1))
+                    // 保存・読込 — The earlier work evidence was not identity-verified. Keep local
+                    // days/confidence/role/quality and reset only contaminated external aggregates.
+                    var needsExternalRevalidation = state.SchemaVersion != NormalizationLearnerLongTermSchemaVersion;
+                    foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerLongTermObservation>())
                     {
-                        // 保存・読込 — The earlier work evidence was not identity-verified. Keep local
-                        // days/confidence/role/quality and reset only contaminated external aggregates.
-                        var needsExternalRevalidation = state.SchemaVersion != NormalizationLearnerLongTermSchemaVersion;
-                        foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerLongTermObservation>())
-                        {
-                            if (string.IsNullOrWhiteSpace(item.HypothesisKey) || item.DistinctObservationDays <= 0)
-                                continue;
-                            observations[item.HypothesisKey] = needsExternalRevalidation
-                                ? item with
-                                {
-                                    MeanExternalStructuralSupport = 0d,
-                                    MeanExternalProviderReliability = 0d,
-                                    LastExternalProviderCount = 0,
-                                    LastExternalEvidenceCount = 0
-                                }
-                                : item;
-                        }
+                        if (string.IsNullOrWhiteSpace(item.HypothesisKey) || item.DistinctObservationDays <= 0)
+                            continue;
+                        observations[item.HypothesisKey] = needsExternalRevalidation
+                            ? item with
+                            {
+                                MeanExternalStructuralSupport = 0d,
+                                MeanExternalProviderReliability = 0d,
+                                LastExternalProviderCount = 0,
+                                LastExternalEvidenceCount = 0
+                            }
+                            : item;
+                    }
+                    if (!needsExternalRevalidation) pending.Load(state.Pending, observations);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        loaded = observations.Count;
+                    loaded = observations.Count;
 #endif
-                        schemaMismatch = needsExternalRevalidation;
-                    }
-                    else if (state is not null)
-                    {
-                        schemaMismatch = true;
-                    }
+                    schemaMismatch = needsExternalRevalidation;
                 }
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -662,8 +976,9 @@ internal static partial class AIrhythmDataState
             catch (Exception)
             #endif
             {
+                readFailed = true;
                 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                WriteDeveloperLog($"NORMALIZATION_LEARNER_LONGTERM_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=start_fresh_without_production_effect");
+                WriteDeveloperLog($"NORMALIZATION_LEARNER_LONGTERM_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=skip_write");
                 #endif
             }
         }
@@ -674,14 +989,13 @@ internal static partial class AIrhythmDataState
             ? new Dictionary<string, NormalizationLearnerLongTermObservation>(observations, StringComparer.Ordinal)
             : null;
         var changed = false;
-        foreach (var signal in currentSignals
-            .Where(x => !string.IsNullOrWhiteSpace(x.HypothesisKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
-            .GroupBy(x => x.HypothesisKey, StringComparer.Ordinal)
-            .Select(g => g.OrderByDescending(x => x.Confidence).ThenByDescending(x => x.RoleFitness).First()))
+        foreach (var signal in BestLearningSignals(currentSignals,
+            static x => (x.HypothesisKey, x.LearnedWork, x.Confidence, x.RoleFitness)))
         {
+            pending.ObserveAgain(signal.HypothesisKey, observations);
             if (observations.TryGetValue(signal.HypothesisKey, out var existing))
             {
-                if (!string.Equals(existing.LastObservedDate, todayText, StringComparison.Ordinal))
+                if (string.CompareOrdinal(todayText, existing.LastObservedDate) > 0)
                 {
                     var n0 = Math.Max(1, existing.DistinctObservationDays);
                     var n1 = n0 + 1;
@@ -733,6 +1047,7 @@ internal static partial class AIrhythmDataState
             }
         }
 
+        var considered = observations;
         if (observations.Count > NormalizationLearnerLongTermLimit)
         {
             observations = observations.Values
@@ -748,7 +1063,14 @@ internal static partial class AIrhythmDataState
             && !NormalizationModelContentChanged(originalAtCapacity, observations))
             changed = false;
 
-        if (context is not null && (changed || schemaMismatch))
+        var pendingRows = pending.Finish(considered, observations, out var pendingChanged);
+        changed |= pendingChanged;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        WriteDeveloperLog($"LEARNING_CAPACITY key={NormalizationLearnerLongTermStorageKey} active={observations.Count} pending={pendingRows.Length} pendingChanged={pendingChanged} day={todayText} resumed={pending.Resumed} promoted={pending.Promoted}");
+#endif
+        if (context is not null && !readFailed && !changed && !schemaMismatch && legacy is not null)
+            LearningDocument<NormalizationLearnerLongTermState>.Migrate(context, NormalizationLearnerLongTermStorageKey, legacy, priorRevision);
+        if (context is not null && !readFailed && (changed || schemaMismatch))
         {
             try
             {
@@ -756,15 +1078,12 @@ internal static partial class AIrhythmDataState
                     NormalizationLearnerLongTermSchemaVersion,
                     "normalization_learner_v12_verified_external_structural_support",
                     DateTimeOffset.Now,
-                    observations.Values.OrderBy(x => x.HypothesisKey, StringComparer.Ordinal).ToArray());
-                var json = JsonSerializer.Serialize(state, JsonOptions);
-                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                var written = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerLongTermStorageKey, json, expectedRevision: null);
-                if (!written.Succeeded)
-                    WriteDeveloperLog($"NORMALIZATION_LEARNER_LONGTERM_MEMORY result=WRITE_FAILED loaded={loaded} stored={observations.Count} schemaMismatch={schemaMismatch} productionMutation=False");
-                #else
-                _ = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerLongTermStorageKey, json, expectedRevision: null);
-                #endif
+                    observations.Values.OrderBy(x => x.HypothesisKey, StringComparer.Ordinal).ToArray(), pendingRows);
+                var verified = LearningDocument<NormalizationLearnerLongTermState>.Save(context, NormalizationLearnerLongTermStorageKey, state, priorRevision);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                if (!verified)
+                    WriteDeveloperLog($"NORMALIZATION_LEARNER_LONGTERM_MEMORY result=WRITE_UNVERIFIED loaded={loaded} stored={observations.Count} schemaMismatch={schemaMismatch}");
+#endif
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             catch (Exception ex)
@@ -822,43 +1141,40 @@ internal static partial class AIrhythmDataState
     }
 
     internal static Dictionary<string, NormalizationLearnerHypothesisSnapshot> ObserveNormalizationLearnerHypotheses(
+        DateOnly observationDate,
         IEnumerable<NormalizationLearnerHypothesisSignal> currentSignals)
     {
         ITvAirPluginRuntimeContext? context;
         lock (Gate) context = _runtimeContext;
 
-        var todayText = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var todayText = observationDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var observations = new Dictionary<string, NormalizationLearnerHypothesisObservation>(StringComparer.Ordinal);
+        var pending = new PendingLearningRows<NormalizationLearnerHypothesisObservation>(NormalizationLearnerHypothesisLimit, static x => x.HypothesisKey, static x => x.LastObservedDate);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var loaded = 0;
 #endif
+        var readFailed = false;
+        LegacyLearning<NormalizationLearnerHypothesisState>? legacy = null;
+        long? priorRevision = null;
         var schemaMismatch = false;
 
         if (context is not null)
         {
             try
             {
-                var stored = context.Storage.Get(NormalizationLearnerStorageNamespace, NormalizationLearnerHypothesisStorageKey);
-                var json = stored.Succeeded ? stored.Value?.Value?.ToString() : null;
-                if (!string.IsNullOrWhiteSpace(json))
+                var state = LearningDocument<NormalizationLearnerHypothesisState>.Read(context, NormalizationLearnerHypothesisStorageKey, out priorRevision, out legacy);
+                if (state is not null)
                 {
-                    var state = JsonSerializer.Deserialize<NormalizationLearnerHypothesisState>(json, JsonOptions);
-                    if (state is not null && state.SchemaVersion == NormalizationLearnerHypothesisSchemaVersion)
+                    foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerHypothesisObservation>())
                     {
-                        foreach (var item in state.Observations ?? Array.Empty<NormalizationLearnerHypothesisObservation>())
-                        {
-                            if (string.IsNullOrWhiteSpace(item.HypothesisKey) || item.DistinctObservationDays <= 0)
-                                continue;
-                            observations[item.HypothesisKey] = item;
-                        }
+                        if (string.IsNullOrWhiteSpace(item.HypothesisKey) || item.DistinctObservationDays <= 0)
+                            continue;
+                        observations[item.HypothesisKey] = item;
+                    }
+                    pending.Load(state.Pending, observations);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                        loaded = observations.Count;
+                    loaded = observations.Count;
 #endif
-                    }
-                    else if (state is not null)
-                    {
-                        schemaMismatch = true;
-                    }
                 }
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -867,8 +1183,9 @@ internal static partial class AIrhythmDataState
             catch (Exception)
             #endif
             {
+                readFailed = true;
                 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                WriteDeveloperLog($"NORMALIZATION_LEARNER_HYPOTHESIS_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=start_fresh_without_production_effect");
+                WriteDeveloperLog($"NORMALIZATION_LEARNER_HYPOTHESIS_MEMORY result=LOAD_ERROR type={ex.GetType().Name} action=skip_write");
                 #endif
             }
         }
@@ -879,18 +1196,17 @@ internal static partial class AIrhythmDataState
             ? new Dictionary<string, NormalizationLearnerHypothesisObservation>(observations, StringComparer.Ordinal)
             : null;
         var changed = false;
-        foreach (var signal in currentSignals
-            .Where(x => !string.IsNullOrWhiteSpace(x.HypothesisKey) && !string.IsNullOrWhiteSpace(x.LearnedWork))
-            .GroupBy(x => x.HypothesisKey, StringComparer.Ordinal)
-            .Select(g => g.OrderByDescending(x => x.Confidence).ThenByDescending(x => x.RoleFitness).First()))
+        foreach (var signal in BestLearningSignals(currentSignals,
+            static x => (x.HypothesisKey, x.LearnedWork, x.Confidence, x.RoleFitness)))
         {
             var isValidated = string.Equals(signal.Decision, "validated", StringComparison.Ordinal);
             var isRejected = signal.Decision.StartsWith("rejected_", StringComparison.Ordinal);
             var isDeferred = !isValidated && !isRejected;
 
+            pending.ObserveAgain(signal.HypothesisKey, observations);
             if (observations.TryGetValue(signal.HypothesisKey, out var existing))
             {
-                if (!string.Equals(existing.LastObservedDate, todayText, StringComparison.Ordinal))
+                if (string.CompareOrdinal(todayText, existing.LastObservedDate) > 0)
                 {
                     observations[signal.HypothesisKey] = existing with
                     {
@@ -907,7 +1223,7 @@ internal static partial class AIrhythmDataState
                     };
                     changed = true;
                 }
-                else
+                else if (string.Equals(todayText, existing.LastObservedDate, StringComparison.Ordinal))
                 {
                     // 処理条件 — Same-day rerenders never fabricate additional learning days. Only the freshest same-day quality
                     // state is retained for tomorrow's comparison.
@@ -937,6 +1253,7 @@ internal static partial class AIrhythmDataState
             }
         }
 
+        var considered = observations;
         if (observations.Count > NormalizationLearnerHypothesisLimit)
         {
             observations = observations.Values
@@ -953,7 +1270,14 @@ internal static partial class AIrhythmDataState
             && !NormalizationModelContentChanged(originalAtCapacity, observations))
             changed = false;
 
-        if (context is not null && (changed || schemaMismatch))
+        var pendingRows = pending.Finish(considered, observations, out var pendingChanged);
+        changed |= pendingChanged;
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        WriteDeveloperLog($"LEARNING_CAPACITY key={NormalizationLearnerHypothesisStorageKey} active={observations.Count} pending={pendingRows.Length} pendingChanged={pendingChanged} day={todayText} resumed={pending.Resumed} promoted={pending.Promoted}");
+#endif
+        if (context is not null && !readFailed && !changed && !schemaMismatch && legacy is not null)
+            LearningDocument<NormalizationLearnerHypothesisState>.Migrate(context, NormalizationLearnerHypothesisStorageKey, legacy, priorRevision);
+        if (context is not null && !readFailed && (changed || schemaMismatch))
         {
             try
             {
@@ -961,15 +1285,12 @@ internal static partial class AIrhythmDataState
                     NormalizationLearnerHypothesisSchemaVersion,
                     "normalization_learner_v5_hypothesis_survival",
                     DateTimeOffset.Now,
-                    observations.Values.OrderBy(x => x.HypothesisKey, StringComparer.Ordinal).ToArray());
-                var json = JsonSerializer.Serialize(state, JsonOptions);
-                #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-                var written = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerHypothesisStorageKey, json, expectedRevision: null);
-                if (!written.Succeeded)
-                    WriteDeveloperLog($"NORMALIZATION_LEARNER_HYPOTHESIS_MEMORY result=WRITE_FAILED loaded={loaded} stored={observations.Count} schemaMismatch={schemaMismatch} productionMutation=False");
-                #else
-                _ = context.Storage.Set(NormalizationLearnerStorageNamespace, NormalizationLearnerHypothesisStorageKey, json, expectedRevision: null);
-                #endif
+                    observations.Values.OrderBy(x => x.HypothesisKey, StringComparer.Ordinal).ToArray(), pendingRows);
+                var verified = LearningDocument<NormalizationLearnerHypothesisState>.Save(context, NormalizationLearnerHypothesisStorageKey, state, priorRevision);
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                if (!verified)
+                    WriteDeveloperLog($"NORMALIZATION_LEARNER_HYPOTHESIS_MEMORY result=WRITE_UNVERIFIED loaded={loaded} stored={observations.Count} schemaMismatch={schemaMismatch}");
+#endif
             }
             #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
             catch (Exception ex)

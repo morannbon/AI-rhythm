@@ -44,14 +44,14 @@ internal static class AIrhythmText
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     internal static bool IsExplicitLatinFullName(string value)
-        => value.Contains(' ') && Regex.IsMatch(value,
+        => value.Contains(' ') && FixedRegex.IsMatch(value,
             @"^[A-Za-z][A-Za-z'’.-]*(?:[ ]+[A-Za-z][A-Za-z'’.-]*){1,3}$",
             RegexOptions.CultureInvariant);
 
     // One anchored spelling grammar is used by source-level explicit-role checks and
     // the saved scoring evidence gate. It is not a rule for any named performer.
     private static bool IsStylizedJapaneseContributorName(string value)
-        => Regex.IsMatch(value,
+        => FixedRegex.IsMatch(value,
             @"^[\p{IsCJKUnifiedIdeographs}]{2,4}[A-Za-z][\p{IsCJKUnifiedIdeographs}]$",
             RegexOptions.CultureInvariant);
 
@@ -60,10 +60,10 @@ internal static class AIrhythmText
     // repeated credits. Accepted shapes are undelimited names, a two-part katakana name,
     // a delimited initial, or a regular Latin full name.
     private static bool IsSingleExplicitCastPerformer(string performer)
-        => Regex.IsMatch(performer,
+        => FixedRegex.IsMatch(performer,
                 @"^[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\u30A1-\u30FA\u30FC-\u30FF]{2,20}$",
                 RegexOptions.CultureInvariant)
-            || Regex.IsMatch(performer,
+            || FixedRegex.IsMatch(performer,
                 @"^[\u30A1-\u30FA\u30FC-\u30FF]{1,20}・[\u30A1-\u30FA\u30FC-\u30FF]{2,30}$",
                 RegexOptions.CultureInvariant)
             || CanonicalDelimitedMiddleInitial(performer) is not null
@@ -136,7 +136,7 @@ internal static class AIrhythmText
     }
 
     private static bool IsExplicitOneWordStageName(string value)
-        => Regex.IsMatch(value, @"^[A-Z][a-z]{2,31}$", RegexOptions.CultureInvariant);
+        => FixedRegex.IsMatch(value, @"^[A-Z][a-z]{2,31}$", RegexOptions.CultureInvariant);
 
     // A member's parenthetical station affiliation is descriptive metadata, not
     // another person's name. Require a complete announcer-office label and never
@@ -157,13 +157,13 @@ internal static class AIrhythmText
             // A trailing affiliation is metadata, not a second performer. Accept it
             // only behind a proven role label and only when it cannot itself name
             // another person. An ordinary second Japanese/Latin name is never erased.
-            var trailing = Regex.Match(candidate,
+            var trailing = FixedRegex.Match(candidate,
                 @"^(?<person>[^()（）\r\n]{2,40})\s*\((?<note>[^()（）\r\n]{2,40})\)$",
                 RegexOptions.CultureInvariant);
             if (!trailing.Success) return null;
             var annotation = trailing.Groups["note"].Value.Trim();
-            if (!Regex.IsMatch(annotation, @"[A-Za-z]", RegexOptions.CultureInvariant)
-                || Regex.IsMatch(annotation, @"[,，、/／:：■【】「」]", RegexOptions.CultureInvariant)
+            if (!FixedRegex.IsMatch(annotation, @"[A-Za-z]", RegexOptions.CultureInvariant)
+                || FixedRegex.IsMatch(annotation, @"[,，、/／:：■【】「」]", RegexOptions.CultureInvariant)
                 || IsSingleExplicitCastPerformer(annotation)
                 || IsExplicitLatinFullName(annotation)
                 || IsExplicitOneWordStageName(annotation)) return null;
@@ -192,7 +192,7 @@ internal static class AIrhythmText
             if (!song.Success) return true;
             var note = song.Groups["note"];
             // A second credited artist after the song title is not publisher metadata.
-            if (note.Success && !Regex.IsMatch(note.Value,
+            if (note.Success && !FixedRegex.IsMatch(note.Value,
                     @"(?:レーベル|レコード|発売元|販売元|音楽出版社|配信元|著作権)",
                     RegexOptions.CultureInvariant)) return true;
             var candidate = song.Groups["person"].Value.Trim();
@@ -278,11 +278,11 @@ internal static class AIrhythmText
             var performer = credit.Groups["person"].Value.Trim();
             if (!IsSingleExplicitCastPerformer(performer)
                 || IsKnownContributorLabel(performer)
-                || !Regex.IsMatch(performer,
+                || !FixedRegex.IsMatch(performer,
                     @"^[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]{2,8}$",
                     RegexOptions.CultureInvariant)) return true;
             // Without a heading the descriptor must be a short Japanese character name.
-            if (!label.Success && !Regex.IsMatch(credit.Groups["descriptor"].Value.Trim(),
+            if (!label.Success && !FixedRegex.IsMatch(credit.Groups["descriptor"].Value.Trim(),
                     @"^[\p{IsCJKUnifiedIdeographs}]{2,16}$", RegexOptions.CultureInvariant))
                 return true;
             person = performer;
@@ -380,7 +380,7 @@ internal static class AIrhythmText
                 confirmed.Add((songRole, artist));
                 continue;
             }
-            var entries = Regex.Split(body, @"\s*(?:、|,|，|/|／|＆|&)\s*", RegexOptions.CultureInvariant);
+            var entries = FixedRegex.Split(body, @"\s*(?:、|,|，|/|／|＆|&)\s*", RegexOptions.CultureInvariant);
             if (entries.Length > 16 || entries.Any(string.IsNullOrWhiteSpace))
                 return true;
             foreach (var entry in entries)
@@ -441,7 +441,7 @@ internal static class AIrhythmText
             if (ExplicitPresenterMember(body, allowJapaneseNameSpace: creditedRole == "voice") is not null) return false;
             if (!body.Contains('・') && body.IndexOfAny(new[] { '、', ',', '＆', '&' }) < 0)
                 return false;
-            var entries = Regex.Split(body, @"\s*(?:・|、|,|＆|&)\s*", RegexOptions.CultureInvariant);
+            var entries = FixedRegex.Split(body, @"\s*(?:・|、|,|＆|&)\s*", RegexOptions.CultureInvariant);
             if (entries.Length < 2 || entries.Length > 8) return true;
             var people = new List<string>(entries.Length);
             foreach (var entry in entries)
@@ -461,7 +461,7 @@ internal static class AIrhythmText
         var bodyMarked = marked.Groups["person"].Value.Trim();
         if (bodyMarked.IndexOfAny(new[] { '、', ',', '＆', '&' }) < 0) return false;
         if (bodyMarked.Contains('「') || bodyMarked.Contains('」')) return true;
-        var markedEntries = Regex.Split(bodyMarked, @"\s*(?:、|,|＆|&)\s*", RegexOptions.CultureInvariant);
+        var markedEntries = FixedRegex.Split(bodyMarked, @"\s*(?:、|,|＆|&)\s*", RegexOptions.CultureInvariant);
         if (markedEntries.Length < 2 || markedEntries.Length > 8 || markedEntries.Any(x => string.IsNullOrWhiteSpace(x)))
             return true;
         var firstOnly = value[..marked.Groups["person"].Index] + markedEntries[0];
@@ -478,7 +478,7 @@ internal static class AIrhythmText
         var value = (source ?? string.Empty).Normalize(NormalizationForm.FormKC).Trim();
         if (value.StartsWith('【'))
         {
-            var labelled = Regex.Match(value,
+            var labelled = FixedRegex.Match(value,
                 @"^【\s*(?<label>[^【】\r\n]{1,40})\s*】\s*(?<person>[^【】\r\n]{2,80})$",
                 RegexOptions.CultureInvariant);
             if (labelled.Success)
@@ -540,10 +540,10 @@ internal static class AIrhythmText
         var normalized = source.Normalize(NormalizationForm.FormKC).Trim();
         // Three or four explicitly separated initials can themselves be a complete
         // stage name. Two initials without a surname are still not sufficient.
-        if (Regex.IsMatch(normalized, @"^[A-Za-z](?:\s*・\s*[A-Za-z]){2,3}$",
+        if (FixedRegex.IsMatch(normalized, @"^[A-Za-z](?:\s*・\s*[A-Za-z]){2,3}$",
                 RegexOptions.CultureInvariant))
             return string.Join("・", normalized.Split('・').Select(part => part.Trim().ToLowerInvariant()));
-        if (!Regex.IsMatch(normalized,
+        if (!FixedRegex.IsMatch(normalized,
                 @"^(?:(?:[\u30A1-\u30FA\u30FC-\u30FF]{2,}\s*・\s*[A-Za-z])|(?:[A-Za-z]\s*・\s*[A-Za-z](?:\s*・\s*[A-Za-z])?))\s*・\s*[\u30A1-\u30FA\u30FC-\u30FF]{2,}$",
                 RegexOptions.CultureInvariant))
             return null;
@@ -560,7 +560,7 @@ internal static class AIrhythmText
         // Saved compact identities cannot prove that a trailing title was part
         // of the contributor's actual name. Quarantine at scoring time without
         // rewriting any historical observation or user-authored SearchCast rule.
-        if (Regex.IsMatch(entity,
+        if (FixedRegex.IsMatch(entity,
                 @"^(?:(?:最高|名誉|特別|総|副)?(?:顧問|監督|コーチ)|[\p{IsCJKUnifiedIdeographs}]{2,12}(?:監督|顧問|コーチ))$",
                 RegexOptions.CultureInvariant))
             return true;
@@ -568,38 +568,38 @@ internal static class AIrhythmText
         // A role plus an unseparated programme qualifier is not a person. Roles ending
         // in a presenter/broadcast occupation remain labels even with a changing prefix.
         // This is one structural rule for new credits and persisted scoring evidence.
-        if (Regex.IsMatch(entity,
+        if (FixedRegex.IsMatch(entity,
                 @"^[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]{0,20}(?:キャスター|アナウンサー|ナレーター|司会者|解説者|実況者|リポーター|レポーター)$",
                 RegexOptions.CultureInvariant))
             return true;
         // Theme-song and music-credit headings describe what is being credited,
         // not the creator's identity. Preserve the original credit for later analysis.
         if ((role is "music" or "artist")
-            && Regex.IsMatch(entity,
+            && FixedRegex.IsMatch(entity,
                 @"^[\p{L}\p{N}]{0,64}(?:テーマソング|テーマ曲|主題歌|挿入歌|劇伴|オープニングテーマ|エンディングテーマ)$",
                 RegexOptions.CultureInvariant))
             return true;
         // With no surviving person separator a long all-kanji credit cannot prove
         // one identity. Do not guess constituent names from character counts.
-        if (Regex.IsMatch(entity, @"^[\p{IsCJKUnifiedIdeographs}]{7,}$", RegexOptions.CultureInvariant)
+        if (FixedRegex.IsMatch(entity, @"^[\p{IsCJKUnifiedIdeographs}]{7,}$", RegexOptions.CultureInvariant)
             && !ContributorGenerationalStageNameRegex.IsMatch(entity))
             return true;
         // A broadcast location, studio or live relay label is context, not an identifiable contributor.
         // Apply to both current metadata and the scoring-only projection of saved observations.
-        if (Regex.IsMatch(entity,
+        if (FixedRegex.IsMatch(entity,
                 @"^(?:現地|中継|会場|スタジオ|[\p{L}\p{N}]{2,}(?:現地|現地中継|会場中継|中継会場|スタジオ中継))$",
                 RegexOptions.CultureInvariant))
             return true;
-        if (Regex.IsMatch(entity,
+        if (FixedRegex.IsMatch(entity,
                 @"^(?:(?:スタジオ|特別|スペシャル|番組|今週の|本日の)?(?:ゲスト|出演者|キャスト|司会|mc|解説|実況|キャスター))$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
-            || Regex.IsMatch(entity,
+            || FixedRegex.IsMatch(entity,
                 @"^(?:(?:気象|ニュース|スポーツ)?キャスター)[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]{2,}$",
                 RegexOptions.CultureInvariant))
             return true;
         // "主題歌 + song/artist" without a delimiter cannot establish a person or artist identity.
         // Do not guess a split from a role prefix; retain the original evidence for later re-evaluation.
-        if (Regex.IsMatch(entity, @"^(?:主題歌|挿入歌|劇伴|テーマ曲|エンディングテーマ|オープニングテーマ)[\p{L}\p{N}]+$",
+        if (FixedRegex.IsMatch(entity, @"^(?:主題歌|挿入歌|劇伴|テーマ曲|エンディングテーマ|オープニングテーマ)[\p{L}\p{N}]+$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
             return true;
         return false;
@@ -617,12 +617,12 @@ internal static class AIrhythmText
         if (IsStylizedJapaneseContributorName(entity)) return false;
         // A Latin initial accompanied by an unverified middle-dot structure is not
         // evidence of one complete name. Defer it rather than silently compacting dots.
-        if (entity.Contains('・') && Regex.IsMatch(entity, @"[A-Za-z]", RegexOptions.CultureInvariant))
+        if (entity.Contains('・') && FixedRegex.IsMatch(entity, @"[A-Za-z]", RegexOptions.CultureInvariant))
             return true;
-        return Regex.IsMatch(entity,
+        return FixedRegex.IsMatch(entity,
                 @"[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}][A-Za-z][A-Za-z.'-]*[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]",
                 RegexOptions.CultureInvariant)
-            || Regex.IsMatch(entity,
+            || FixedRegex.IsMatch(entity,
                 @"^[\p{IsKatakana}]{5,}[\p{IsCJKUnifiedIdeographs}]{3,}$",
                 RegexOptions.CultureInvariant);
     }

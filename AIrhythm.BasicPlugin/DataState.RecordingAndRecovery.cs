@@ -90,7 +90,12 @@ internal static partial class AIrhythmDataState
         return $"{scope}:event:{eventId}:{start.UtcDateTime.Ticks}";
     }
 
+    private static readonly AIrhythmTitleTransformCache<string, string> StationDigests = new();
+
     private static string RecordingStationFingerprint(string? serviceName)
+        => StationDigests.GetOrAdd(serviceName ?? string.Empty, serviceName?.Length ?? 0, ComputeStationFingerprint);
+
+    private static string ComputeStationFingerprint(string serviceName)
     {
         // Station spelling variations (full-width Latin digits/space) resolve to the same value.
         // All projections use this one function. The digest does not expose programme metadata.
@@ -115,7 +120,11 @@ internal static partial class AIrhythmDataState
             item.NetworkId, item.TransportStreamId, item.ServiceId, item.EventId,
             item.ScheduledStartTime, item.Start);
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TvAirRecordingHistoryDto, string> RecordingKeys = new();
     private static string UsageRecordingIdentity(TvAirRecordingHistoryDto item)
+        => RecordingKeys.GetValue(item, static row => ComputeRecordingKey(row));
+
+    private static string ComputeRecordingKey(TvAirRecordingHistoryDto item)
         => RecordingIdentity(item.RecordingId, item.ReservationId,
             item.NetworkId, item.TransportStreamId, item.ServiceId, item.EventId,
             item.ScheduledStartTime, item.Start, item.ServiceName);
@@ -161,14 +170,8 @@ internal static partial class AIrhythmDataState
         => BookingLearningIdentity(item.ReservationId, item.NetworkId, item.TransportStreamId, item.ServiceId,
             item.ServiceName, item.ScheduledStartTime == default ? item.Start : item.ScheduledStartTime, createdAt);
 
-    private static string RecordingBackedBookingIdentity(TvAirRecordingHistoryDto item)
-    {
-        DateTimeOffset? createdAt = null;
-        lock (Gate)
-            if (RecordingFacts.TryGetValue(UsageRecordingIdentity(item), out var fact))
-                createdAt = fact.ReservationCreatedAt;
-        return RecordingSlotBookingIdentity(item, createdAt);
-    }
+    internal static string RecordingBackedBookingIdentity(TvAirRecordingHistoryDto item)
+        => BookingFor(item).Key;
 
     internal static string LegacyReservationLearningIdentity(TvAirReservationDto item)
         => string.IsNullOrWhiteSpace(item.ReservationId) ? string.Empty : $"reservation:{item.ReservationId}";
@@ -284,6 +287,21 @@ internal static partial class AIrhythmDataState
             && old.ScheduledStartTime == current.ScheduledStartTime
             && old.Start == current.Start;
 
+    private static IReadOnlyList<TvAirRecordingHistoryDto> ReadRecordingHistory(
+        ITvAirPluginRuntimeContext context, int limit)
+    {
+        IReadOnlyList<TvAirRecordingHistoryDto> Read(bool includeDetails)
+            => context.Recordings.ListHistory(new TvAirRecordingHistoryQueryDto
+            {
+                IncludeSystemEntries = false,
+                IncludeProgramDetails = includeDetails,
+                Limit = limit
+            });
+
+        try { return Read(true); }
+        catch (UnauthorizedAccessException) { return Read(false); }
+    }
+
     private static AIrhythmRecordingFact ToRecordingFact(
         TvAirRecordingHistoryDto item, TvAirReservationDto? matchingReservation = null)
         => new(
@@ -308,15 +326,31 @@ internal static partial class AIrhythmDataState
             matchingReservation?.Intent ?? TvAirReservationIntent.Unspecified,
             AIrhythmPreferenceOriginPolicy.RecordingSource(item, matchingReservation),
             item.Succeeded, item.TargetServiceScrambleCount,
-            matchingReservation is { CreatedAt: var created } && created != default ? created : null);
+            matchingReservation is { CreatedAt: var created } && created != default ? created : null,
+            item.Summary, item.Detail, item.ExtendedItems);
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AIrhythmRecordingFact, TvAirRecordingHistoryDto> FactViews = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TvAirRecordingHistoryDto, ArchivedProgramme> Archives = new();
+
+    internal static ArchivedProgramme? ArchiveOf(TvAirRecordingHistoryDto row)
+        => Archives.TryGetValue(row, out var archive) ? archive : null;
 
     private static TvAirRecordingHistoryDto FromRecordingFact(AIrhythmRecordingFact fact)
+        => FactViews.GetValue(fact, static value =>
+        {
+            var row = ProjectRecording(value);
+            if (value.Archive is { } archive) Archives.Add(row, archive);
+            return row;
+        });
+
+    private static TvAirRecordingHistoryDto ProjectRecording(AIrhythmRecordingFact fact)
         => new()
         {
             ReservationId = fact.ReservationId,
             RecordingId = fact.RecordingId,
             ServiceName = fact.ServiceName,
             ProgramTitle = fact.ProgramTitle,
+            Summary = fact.Summary, Detail = fact.Detail, ExtendedItems = fact.ExtendedItems,
             NetworkId = fact.NetworkId,
             TransportStreamId = fact.TransportStreamId,
             ServiceId = fact.ServiceId,
@@ -376,7 +410,7 @@ internal static partial class AIrhythmDataState
         AIrhythmRecordingFact saved, AIrhythmRecordingFact incoming)
     {
         var savedQuality = FromRecordingFact(saved);
-        var incomingQuality = FromRecordingFact(incoming);
+        var incomingQuality = ProjectRecording(incoming);
         // The same terminal-evidence policy owns persisted facts and the recovery journal.
         // A partial later success must not silently erase an earlier finalized failure.
         var terminalCorrection = AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(incomingQuality)
@@ -390,6 +424,9 @@ internal static partial class AIrhythmDataState
         {
             ServiceName = string.IsNullOrWhiteSpace(saved.ServiceName) ? incoming.ServiceName : saved.ServiceName,
             ProgramTitle = string.IsNullOrWhiteSpace(saved.ProgramTitle) ? incoming.ProgramTitle : saved.ProgramTitle,
+            Summary = saved.Archive?.HasSummary == true ? null : saved.Summary ?? incoming.Summary,
+            Detail = saved.Archive?.HasDetail == true ? null : saved.Detail ?? incoming.Detail,
+            ExtendedItems = saved.Archive?.HasExtended == true ? null : saved.ExtendedItems ?? incoming.ExtendedItems,
             EventId = saved.EventId == 0 ? incoming.EventId : saved.EventId,
             Genre = string.IsNullOrWhiteSpace(saved.Genre) ? incoming.Genre : saved.Genre,
             GenreCodes = string.IsNullOrWhiteSpace(saved.GenreCodes) ? incoming.GenreCodes : saved.GenreCodes,
@@ -422,6 +459,112 @@ internal static partial class AIrhythmDataState
                 ? saved.ReservationSource : incoming.ReservationOriginKnown ? incoming.ReservationSource : saved.ReservationSource,
             ReservationCreatedAt = saved.ReservationCreatedAt ?? incoming.ReservationCreatedAt
         };
+    }
+
+    // Keep source text only for unresolved quality evidence. All other raw text stays
+    // in the original revision-checked month, including line breaks and null fields.
+    private static AIrhythmRecordingFact CompactStoredFact(AIrhythmRecordingFact row)
+        => CompactWithEvidence(row, null);
+
+    private static AIrhythmRecordingFact CompactWithEvidence(AIrhythmRecordingFact row, ArchivedProgramme? cached)
+    {
+        if (row.Archive is not null) throw new InvalidOperationException("Expected complete recording");
+        if (row.Summary is null && row.Detail is null && row.ExtendedItems is null) return row;
+        if (AIrhythmRecoveryEvidencePolicy.IsDefective(ProjectRecording(row))) return row;
+        var archive = cached ?? new ArchivedProgramme(row.Summary is not null, row.Detail is not null,
+            row.ExtendedItems is not null,
+            string.Empty,
+            AIrhythmRecommendationEngine.ArchivedContributors(row.ExtendedItems));
+        return row with { Summary = null, Detail = null, ExtendedItems = null, Archive = archive };
+    }
+
+    private static AIrhythmRecordingFact RestoreProgramme(AIrhythmRecordingFact row, AIrhythmRecordingFact original)
+    {
+        if (row.Archive is not { } archive) return row;
+        if (!string.Equals(row.Identity, CanonicalRecordingFactIdentity(original), StringComparison.OrdinalIgnoreCase)
+            || RecordingFactMonthKey(row) != RecordingFactMonthKey(original)
+            || (archive.HasSummary ? original.Summary is null : original.Summary is not null && original.Summary != row.Summary)
+            || (archive.HasDetail ? original.Detail is null : original.Detail is not null && original.Detail != row.Detail)
+            || (archive.HasExtended ? original.ExtendedItems is null : original.ExtendedItems is not null && original.ExtendedItems != row.ExtendedItems))
+            throw new InvalidOperationException("Recording detail source mismatch");
+        return row with { Summary = original.Summary ?? row.Summary, Detail = original.Detail ?? row.Detail,
+            ExtendedItems = original.ExtendedItems ?? row.ExtendedItems, Archive = null };
+    }
+
+    // This derived cache never supplies identities, quality, reservation origins or original text.
+    // Read the canonical month first: the SDK exposes no revision-only storage operation.
+    private const string ProgrammeIndexNamespace = "recordingProgrammeIndex";
+    private sealed record ProgrammeIndex(string SourceHash, string EvidenceHash,
+        ArchivedProgramme?[] Evidence, int Schema, int ContributorVersion, string Culture);
+
+    private static string ProgrammeDigest(string value)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    private static string EvidenceDigest(ArchivedProgramme?[] evidence)
+        => ProgrammeDigest(JsonSerializer.Serialize(evidence, JsonOptions));
+
+    private static ProgrammeIndex? ReadProgrammeIndex(ITvAirPluginRuntimeContext context,
+        string month, string sourceHash, AIrhythmRecordingFact[] rows)
+    {
+        try
+        {
+            var result = context.Storage.Get(ProgrammeIndexNamespace, month);
+            if (!result.Succeeded || result.Value?.Value?.ToString() is not string json) return null;
+            var index = JsonSerializer.Deserialize<ProgrammeIndex>(json, JsonOptions);
+            if (index is null || index.Schema != 1 || index.ContributorVersion != ContributorLogicVersion
+                || index.Culture != CultureInfo.CurrentCulture.Name || index.SourceHash != sourceHash
+                || index.Evidence is null || index.Evidence.Length != rows.Length
+                || index.EvidenceHash != EvidenceDigest(index.Evidence)) return null;
+            for (int n = 0; n < rows.Length; n++)
+            {
+                if (index.Evidence[n] is not { } evidence) continue;
+                var row = rows[n];
+                if (evidence.HasSummary != (row.Summary is not null)
+                    || evidence.HasDetail != (row.Detail is not null)
+                    || evidence.HasExtended != (row.ExtendedItems is not null)
+                    || evidence.Contributors is null || evidence.DescriptionGenre is null) return null;
+            }
+            return index;
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static void SaveProgrammeIndex(ITvAirPluginRuntimeContext context, string month,
+        string sourceHash, ArchivedProgramme?[] evidence)
+    {
+        if (!evidence.Any(x => x is not null)) return;
+        try
+        {
+            var index = new ProgrammeIndex(sourceHash, EvidenceDigest(evidence), evidence, 1,
+                ContributorLogicVersion, CultureInfo.CurrentCulture.Name);
+            var stored = context.Storage.Set(ProgrammeIndexNamespace, month, JsonSerializer.Serialize(index, JsonOptions));
+            if (!stored.Succeeded) throw new InvalidOperationException("Index unavailable");
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            WriteDeveloperLog($"PROGRAMME_INDEX_WRITE month={month} rows={evidence.Length} indexed={evidence.Count(x => x is not null)} result=STORED");
+#endif
+        }
+        catch (Exception)
+        {
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+            WriteDeveloperLog($"RECORDING_PROGRAMME_INDEX month={month} result=DEFERRED source=recordingFacts");
+#endif
+        }
+    }
+
+    private static void RestoreMonth(ITvAirPluginRuntimeContext context, string month,
+        long? expectedRevision, AIrhythmRecordingFact[] rows)
+    {
+        if (!rows.Any(x => x.Archive is not null)) return;
+        var entry = context.Storage.Get(RecordingFactStorageNamespace, month);
+        if (!entry.Succeeded || entry.Value is null || entry.Value.Revision != expectedRevision
+            || entry.Value.Value?.ToString() is not string json)
+            throw new InvalidOperationException("Recording source month changed");
+        var original = (JsonSerializer.Deserialize<AIrhythmRecordingFact[]>(json, JsonOptions)
+            ?? throw new InvalidOperationException("Missing recording month"))
+            .ToDictionary(CanonicalRecordingFactIdentity, StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < rows.Length; index++)
+            if (rows[index].Archive is not null)
+                rows[index] = RestoreProgramme(rows[index], original[rows[index].Identity]);
     }
 
     private static string RecordingFactMonthKey(AIrhythmRecordingFact fact)
@@ -465,7 +608,66 @@ internal static partial class AIrhythmDataState
         }
     }
 
+    private static readonly Dictionary<string, HashSet<string>> FactMonths = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, HashSet<string>> FactsByReservation = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, string> UnverifiedMonthWrites = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> PendingOriginChecks = new(StringComparer.OrdinalIgnoreCase);
+    private static TvAirRecordingHistoryDto[]? _finalizedView;
+    private static TvAirRecordingHistoryDto[]? _admittedView;
+
+    // Only this published array has copy-on-change semantics. Caller-owned
+    // collections still require full signature and causal validation.
+    internal static bool IsCurrentAdmittedView(IReadOnlyList<TvAirRecordingHistoryDto> rows)
+    {
+        lock (Gate) return _recordingFactsLoaded && ReferenceEquals(rows, _admittedView);
+    }
+    private static TvAirRecordingHistoryDto[]? _countedView;
+    private static long _countedRevision;
+
+    // All updates run under Gate. Immutable arrays may outlive a subsequent change.
+    private static void IndexFact(AIrhythmRecordingFact fact, AIrhythmRecordingFact? previous)
+    {
+        static void Add(Dictionary<string, HashSet<string>> groups, string group, string key)
+        {
+            if (!groups.TryGetValue(group, out var keys))
+                groups[group] = keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            keys.Add(key);
+        }
+        if (previous is not null)
+        {
+            FactMonths[RecordingFactMonthKey(previous)].Remove(previous.Identity);
+            if (!string.IsNullOrWhiteSpace(previous.ReservationId))
+                FactsByReservation[previous.ReservationId].Remove(previous.Identity);
+        }
+        Add(FactMonths, RecordingFactMonthKey(fact), fact.Identity);
+        if (!string.IsNullOrWhiteSpace(fact.ReservationId))
+            Add(FactsByReservation, fact.ReservationId, fact.Identity);
+        PendingOriginChecks.Add(fact.Identity);
+        _admittedView = _finalizedView = null;
+    }
+
+    private static void ClearRecordingIndexes()
+    {
+        _archiveCleanupContext = null;
+        FactMonths.Clear();
+        UnverifiedMonthWrites.Clear();
+        FactsByReservation.Clear();
+        PendingOriginChecks.Clear();
+        _countedView = null;
+        _admittedView = _finalizedView = null;
+    }
+
+    private static TvAirRecordingHistoryDto[] FinalizedView()
+        => _finalizedView ??= RecordingFacts.Values.Where(x => x.ResultFinalized)
+            .Select(FromRecordingFact).ToArray();
+
     private static bool EnsureRecordingFactsLoaded(ITvAirPluginRuntimeContext context)
+    {
+        lock (Gate) if (_recordingFactsLoaded) return true;
+        lock (RecordingFactsPersistenceGate) return LoadRecordingMonths(context);
+    }
+
+    private static bool LoadRecordingMonths(ITvAirPluginRuntimeContext context)
     {
         lock (Gate)
         {
@@ -490,8 +692,15 @@ internal static partial class AIrhythmDataState
                 revisions.Add(key, entry.Value.Revision);
                 var facts = JsonSerializer.Deserialize<AIrhythmRecordingFact[]>(json, JsonOptions)
                     ?? throw new InvalidOperationException("Recording fact chunk invalid");
-                foreach (var fact in facts)
+                var sourceHash = ProgrammeDigest(json);
+                var index = ReadProgrammeIndex(context, key, sourceHash, facts);
+                var evidence = index?.Evidence ?? new ArchivedProgramme?[facts.Length];
+#if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+                WriteDeveloperLog($"PROGRAMME_INDEX_READ month={key} rows={facts.Length} result={(index is not null ? "REUSED" : "PARSE")} summary={facts.Count(x => x.Summary is not null)} detail={facts.Count(x => x.Detail is not null)} extended={facts.Count(x => x.ExtendedItems is not null)}");
+#endif
+                for (var n = 0; n < facts.Length; n++)
                 {
+                    var fact = facts[n];
                     if (string.IsNullOrWhiteSpace(fact.Identity))
                         throw new InvalidOperationException("Recording fact identity missing");
                     if (RecordingFactMonthKey(fact) != key)
@@ -500,11 +709,15 @@ internal static partial class AIrhythmDataState
                         continue;
                     var identity = CanonicalRecordingFactIdentity(fact);
                     var canonical = fact.Identity == identity ? fact : fact with { Identity = identity };
+                    canonical = CompactWithEvidence(canonical, evidence[n]);
+                    evidence[n] = canonical.Archive;
                     if (!loaded.TryAdd(identity, canonical))
                         throw new InvalidOperationException("Distinct recording rows share a canonical identity");
                     if (fact.Identity != identity)
                         migratedMonths.Add(key);
                 }
+                if (index is null && !migratedMonths.Contains(key))
+                    SaveProgrammeIndex(context, key, sourceHash, evidence);
             }
         }
         #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -524,11 +737,13 @@ internal static partial class AIrhythmDataState
         var usageReceiptAliasesAdded = false;
         lock (Gate)
         {
+            if (!ReferenceEquals(_runtimeContext, context)) return false;
             if (!_recordingFactsLoaded)
             {
                 foreach (var pair in loaded)
                 {
                     RecordingFacts[pair.Key] = pair.Value;
+                    IndexFact(pair.Value, null);
                     // The historical counted receipt belongs to this exact stored recording, not to
                     // a different programme which only happened to reuse the v2 identity.
                     var legacyReceipt = UsageRecordingLedgerKey(LegacyRecordingFactIdentity(pair.Value));
@@ -550,7 +765,7 @@ internal static partial class AIrhythmDataState
         if (usageReceiptAliasesAdded)
             PersistUsageCounterState(context);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        WriteDeveloperLog($"recording fact store loaded facts={loaded.Count} chunks={revisions.Count} identityMigratedMonths={migratedMonths.Count} identityVersion=3 policy=append_success_terminal_no_host_deletion");
+        WriteDeveloperLog($"recording fact store loaded facts={loaded.Count} chunks={revisions.Count} identityMigratedMonths={migratedMonths.Count} identityVersion=3 policy=archive_delta_verified");
 #endif
         return true;
     }
@@ -559,6 +774,7 @@ internal static partial class AIrhythmDataState
     {
         lock (Gate)
         {
+            if (!_recordingFactsLoaded || !ReferenceEquals(_runtimeContext, context)) return;
             RecordingFactsDirtyMonths.UnionWith(monthKeys);
         }
 
@@ -578,14 +794,37 @@ internal static partial class AIrhythmDataState
                     RecordingFactChunkRevisions.TryGetValue(month, out var knownRevision);
                     expectedRevision = RecordingFactChunkRevisions.ContainsKey(month) ? knownRevision : null;
                     generation = _recordingFactsGeneration;
-                    rows = RecordingFacts.Values
-                        .Where(x => RecordingFactMonthKey(x) == month)
+                    rows = FactMonths[month].Select(key => RecordingFacts[key])
                         .OrderBy(x => x.ActualStart ?? x.Start)
                         .ThenBy(x => x.Identity, StringComparer.Ordinal)
                         .ToArray();
                 }
                 try
                 {
+                    // Set can commit even if its immediate readback fails. A retry may advance
+                    // the expected revision only for the exact content written by this session.
+                    string? pending;
+                    lock (Gate) UnverifiedMonthWrites.TryGetValue(month, out pending);
+                    if (pending is not null)
+                    {
+                        var stored = context.Storage.Get(RecordingFactStorageNamespace, month);
+                        if (!stored.Succeeded || stored.Value is null || stored.Value.Value?.ToString() is not string source
+                            || ProgrammeDigest(source) != pending)
+                            throw new InvalidOperationException("Cannot verify previous recording write");
+                        expectedRevision = stored.Value.Revision;
+                        lock (Gate) RecordingFactChunkRevisions[month] = stored.Value.Revision;
+                    }
+                    var savedRefs = (AIrhythmRecordingFact[])rows.Clone();
+                    RestoreMonth(context, month, expectedRevision, rows);
+                    var compact = new AIrhythmRecordingFact[rows.Length];
+                    for (int n = 0; n < rows.Length; n++)
+                    {
+                        var previous = savedRefs[n];
+                        compact[n] = previous.Archive is not null && previous.Summary is null
+                            && previous.Detail is null && previous.ExtendedItems is null
+                            && !AIrhythmRecoveryEvidencePolicy.IsDefective(FromRecordingFact(previous))
+                            ? previous : CompactStoredFact(rows[n]);
+                    }
                     var json = JsonSerializer.Serialize(rows, JsonOptions);
                     // 処理条件 — A failed or stale read cannot authorize replacing a complete historical month. Bound updates to
                     // the loaded source revision.
@@ -594,16 +833,32 @@ internal static partial class AIrhythmDataState
                     var written = context.Storage.Set(RecordingFactStorageNamespace, month, json, expectedRevision: expectedRevision);
                     if (!written.Succeeded)
                         throw new InvalidOperationException("Recording fact chunk write failed");
+                    var digest = ProgrammeDigest(json);
+                    lock (Gate) UnverifiedMonthWrites[month] = digest;
                     var readback = context.Storage.Get(RecordingFactStorageNamespace, month);
                     if (!readback.Succeeded || readback.Value is null ||
                         !string.Equals(readback.Value.Value?.ToString(), json, StringComparison.Ordinal))
                         throw new InvalidOperationException("Recording fact chunk verification failed");
                     lock (Gate)
                     {
+                        if (!ReferenceEquals(context, _runtimeContext) || !_recordingFactsLoaded) continue;
                         RecordingFactChunkRevisions[month] = readback.Value.Revision;
+                        UnverifiedMonthWrites.Remove(month);
+                        for (int n = 0; n < compact.Length; n++)
+                        {
+                            var prior = savedRefs[n];
+                            if (ReferenceEquals(prior, compact[n])) continue;
+                            if (RecordingFacts.TryGetValue(prior.Identity, out var current)
+                                && ReferenceEquals(current, prior))
+                            {
+                                RecordingFacts[prior.Identity] = compact[n];
+                                _admittedView = _finalizedView = null;
+                            }
+                        }
                         if (_recordingFactsGeneration == generation)
                             RecordingFactsDirtyMonths.Remove(month);
                     }
+                    SaveProgrammeIndex(context, month, digest, compact.Select(x => x.Archive).ToArray());
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
                     WriteDeveloperLog($"RECORDING_QUALITY_CHUNK_READBACK result=MATCH month={month} rows={rows.Length} bytes={json.Length} mutation=none");
 #endif
@@ -661,7 +916,8 @@ internal static partial class AIrhythmDataState
     // state remains a separate development item.
     // One strict episode syntax for both the durable journal and the recovery display. A generic
     // "ep" within an unrelated film title is never an episode without an adjacent number.
-    private const string RecoveryEpisodeMarkerPattern =
+    private const int RecoveryLookupSchema = 8;
+    internal const string RecoveryEpisodeMarkerPattern =
         @"(?:[#＃♯]\s*(?<number>[0-9]{1,4})(?![0-9])|第\s*(?<number>[0-9]{1,4})\s*(?:話|章)|(?:episode|ep\.?)\s*(?<number>[0-9]{1,4})(?![0-9])|(?<number>[0-9]{1,4})\s*話)";
 
     // 録画実績・復旧 — Some listings contract a multi-episode span as 第1・2話 or 第1・第2話.
@@ -670,15 +926,22 @@ internal static partial class AIrhythmDataState
     private const string RecoveryContractedEpisodeGroupPattern =
         @"(?:第\s*[0-9]{1,4}|[0-9]{1,4})(?:\s*(?:話|章))?\s*(?:[-~〜～–—－]|[,，、・･/／&＆+＋])\s*(?:第\s*)?[0-9]{1,4}\s*(?:話|章)";
 
+    private static readonly AIrhythmTitleTransformCache<string, string> RecoveryTexts = new();
+    internal static string RecoveryText(string title)
+        => RecoveryTexts.GetOrAdd(title, title.Length, static raw => AIrhythmRecommendationEngine.NormalizeRepeatedOrdinal(AIrhythmRecommendationEngine.NormalizeBroadcastEnvelope(raw.Normalize(NormalizationForm.FormKC))));
+
+    private static readonly Regex ContractedEpisodes = new(RecoveryContractedEpisodeGroupPattern,
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex EpisodeMarker = new(RecoveryEpisodeMarkerPattern,
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     internal static bool HasContractedRecoveryEpisodeGroup(string? title)
         => !string.IsNullOrWhiteSpace(title)
-            && Regex.IsMatch(title.Normalize(NormalizationForm.FormKC),
-                RecoveryContractedEpisodeGroupPattern, RegexOptions.IgnoreCase);
+            && ContractedEpisodes.IsMatch(RecoveryText(title));
 
     internal static bool HasRecoveryEpisodeSyntax(string? title)
         => !string.IsNullOrWhiteSpace(title)
-            && Regex.IsMatch(title.Normalize(NormalizationForm.FormKC),
-                RecoveryEpisodeMarkerPattern, RegexOptions.IgnoreCase);
+            && EpisodeMarker.IsMatch(RecoveryText(title));
 
     // Cache only the deterministic title transform. Never retain a recording or its quality.
     private static readonly AIrhythmTitleTransformCache<(string Title, string Culture), string> RecoveryEpisodeKeys = new();
@@ -692,10 +955,10 @@ internal static partial class AIrhythmDataState
         return key.Length != 0;
     }
 
-    private static bool ParseRecoveryEpisodeKey(string title, out string key)
+    internal static bool TrySingleEpisodeMarker(string normalized, Match match, out int number)
     {
-        key = string.Empty;
-        var normalized = title.Normalize(NormalizationForm.FormKC);
+        number = 0;
+        if (!match.Success || match.NextMatch().Success) return false;
         if (HasContractedRecoveryEpisodeGroup(normalized)) return false;
         // 録画実績・復旧 — A broadcast carrying several episodes is not a single-episode identity. In particular #1-12,
         // #1~12, #1,2, #1/#2 and 第1～3話 must not silently degrade to episode 1. Never expand ranges into separate
@@ -704,46 +967,78 @@ internal static partial class AIrhythmDataState
             @"(?:[#＃♯]\s*\d{1,4}|(?:episode|ep\.?)\s*\d{1,4}|第\s*\d{1,4}\s*(?:話|章)?|\d{1,4}\s*話)\s*(?:[-~〜～–—－]|[,，、/／&＆+＋])\s*(?:(?:[#＃♯]|(?:episode|ep\.?)|第)\s*)?\d{1,4}",
             RegexOptions.IgnoreCase))
             return false;
-        var matches = Regex.Matches(normalized, RecoveryEpisodeMarkerPattern, RegexOptions.IgnoreCase);
-        // 作品識別 — Multiple individually stated episodes (e.g. 第1話・第2話) are also ambiguous for an episode-specific
-        // repair attempt.
-        if (matches.Count != 1) return false;
-        var match = matches[0];
         if (!int.TryParse(match.Groups["number"].Value, NumberStyles.None,
-                CultureInfo.InvariantCulture, out var number) || number < 1)
+                CultureInfo.InvariantCulture, out number) || number < 1)
             return false;
-        var stem = normalized[..match.Index];
+        return true;
+    }
+
+    private static bool ParseRecoveryEpisodeKey(string title, out string key)
+    {
+        key = string.Empty;
+        var normalized = RecoveryText(title);
+        var match = EpisodeMarker.Match(normalized);
+        if (!TrySingleEpisodeMarker(normalized, match, out var number)) return false;
+        var stem = AIrhythmRecommendationEngine.StripNonIdentityBroadcastAnnotations(normalized[..match.Index]);
         // 作品識別 — Retain season and edition markers in the stem: never merge an episode from a different season
         // because its numeric episode happens to match.
-        var compact = new string(stem.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
-        if (compact.Length < 4) return false;
+        var compact = AIrhythmRecommendationEngine.EpisodeStem(stem);
+        if (compact.Length == 0) return false;
         key = compact + "#" + number.ToString(CultureInfo.InvariantCulture);
         return true;
     }
 
-    // 録画実績・復旧 — A multi-episode EPG listing is a *coverage hint* only. It is never proof of episode-level
-    // recording quality and cannot close or reserve a recovery case. Never expand arbitrary lists or titles
-    // containing a second episode marker.
+    // Keep both forms from the same parse: lookup uses the compact key,
+    // while title comparisons need the original boundaries before the range.
+    internal readonly record struct RecoveryRange(string TitleStem, string Stem, int First, int Last);
+    private static readonly AIrhythmTitleTransformCache<(string Title, string Culture), RecoveryRange?> RecoveryRanges = new();
+
+    internal static RecoveryRange? ReadRecoveryRange(string? title)
+        => string.IsNullOrWhiteSpace(title) ? null
+            : RecoveryRanges.GetOrAdd((title, CultureInfo.CurrentCulture.Name), title.Length,
+                static input => ParseRecoveryRange(RecoveryText(input.Title)));
+
     internal static bool TryRecoveryMultiEpisodeRange(string? title, out string stem, out int first, out int last)
     {
-        stem = string.Empty;
-        first = last = 0;
-        if (string.IsNullOrWhiteSpace(title)) return false;
-        var normalized = title.Normalize(NormalizationForm.FormKC);
-        var range = Regex.Match(normalized,
-            @"(?:[#＃♯]\s*(?<a>[0-9]{1,4})|第\s*(?<a>[0-9]{1,4})\s*(?:話|章)?)\s*[-~〜～–—－]\s*(?:[#＃♯]\s*|第\s*)?(?<b>[0-9]{1,4})(?:\s*(?:話|章))?");
-        if (!range.Success || !int.TryParse(range.Groups["a"].Value, out first)
-            || !int.TryParse(range.Groups["b"].Value, out last)
-            || first < 1 || last <= first || last - first > 99) return false;
-        // 作品識別 — If additional episode markers exist, the title is structurally ambiguous.
-        var remainder = normalized.Remove(range.Index, range.Length);
-        if (Regex.IsMatch(remainder, @"(?:[#＃♯]\s*\d{1,4}|第\s*\d{1,4}\s*(?:話|章))")) return false;
-        stem = new string(normalized[..range.Index]
-            .Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
-        return stem.Length >= 4;
+        var range = ReadRecoveryRange(title);
+        stem = range?.Stem ?? string.Empty;
+        first = range?.First ?? 0;
+        last = range?.Last ?? 0;
+        return range.HasValue;
+    }
+
+    private static readonly Regex ContinuousRange = new(
+        @"(?:[#♯]\s*(?<a>[0-9]{1,4})|第\s*(?<a>[0-9]{1,4})\s*(?:話|章)?)\s*[-~〜～–—－]\s*(?:[#♯第]\s*)?(?<b>[0-9]{1,4})(?![0-9])(?:\s*(?:話|章))?",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex ExtraRangeMember = new(
+        @"^\s*[-~〜～–—－,、・/&+]\s*(?:[#♯第]\s*)?[0-9]|^\s*(?:期|部|シーズン|シリーズ)",
+        RegexOptions.CultureInvariant);
+
+    private static RecoveryRange? ParseRecoveryRange(string normalized)
+    {
+        var range = ContinuousRange.Match(normalized);
+        if (!range.Success || !int.TryParse(range.Groups["a"].Value, out var first)
+            || !int.TryParse(range.Groups["b"].Value, out var last)
+            || first < 1 || last <= first || last - first > 99) return null;
+        var before = normalized[..range.Index];
+        var after = normalized[(range.Index + range.Length)..];
+        // Check separately so removal cannot splice two unrelated fragments.
+        if (EpisodeMarker.IsMatch(before) || EpisodeMarker.IsMatch(after)
+            || ContinuousRange.IsMatch(before) || ContinuousRange.IsMatch(after)
+            || ExtraRangeMember.IsMatch(after)) return null;
+        var titleStem = AIrhythmRecommendationEngine.StripNonIdentityBroadcastAnnotations(before).Trim();
+        var stem = AIrhythmRecommendationEngine.EpisodeStem(titleStem);
+        return stem.Length == 0 ? null : new RecoveryRange(titleStem, stem, first, last);
     }
 
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+    private static int RecoveryJournalCount()
+    {
+        if (!_recoveryLazyIndexed) return RecoveryAttempts.Count;
+        var keys = _verifiedRecoveryLookup.Select(x => x.Identity).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _recoveryIndexedTotal + RecoveryAttempts.Values.Count(x => !keys.Contains(x.Identity));
+    }
+
     // 録画実績・復旧 — Read-only recovery candidate detection. Construct a snapshot-local hash index of future EPG
     // events; never reserve, resolve, or mutate recovery evidence here. No extra I/O, timers, background
     // tasks, or network requests.
@@ -759,7 +1054,7 @@ internal static partial class AIrhythmDataState
         lock (Gate)
         {
             if (!_recoveryAttemptsLoaded) return;
-            journalCount = _recoveryLazyIndexed ? _recoveryIndexedTotal + RecoveryAttempts.Values.Count(x => !_verifiedRecoveryLookup.Any(e => string.Equals(e.Identity, x.Identity, StringComparison.OrdinalIgnoreCase))) : RecoveryAttempts.Count;
+            journalCount = RecoveryJournalCount();
             usedVerifiedLookup = _recoveryLookupChecked && _verifiedRecoveryLookup.Length == journalCount
                 && (_recoveryLazyIndexed || _verifiedRecoveryLookup.All(e => RecoveryAttempts.ContainsKey(e.Identity)));
             lookup = usedVerifiedLookup ? _verifiedRecoveryLookup.ToArray() : Array.Empty<AIrhythmRecoveryLookupEntry>();
@@ -917,7 +1212,7 @@ internal static partial class AIrhythmDataState
             var result = context.Storage.Get(RecoveryLookupStorageNamespace, RecoveryLookupStorageKey);
             if (!result.Succeeded || result.Value?.Value is null) return false;
             var manifest = JsonSerializer.Deserialize<AIrhythmRecoveryLookupManifest>(result.Value.Value.ToString() ?? "", JsonOptions);
-            if (manifest?.SchemaVersion != 2 || manifest.Entries is null || manifest.Months is null) return false;
+            if (manifest?.SchemaVersion != RecoveryLookupSchema || manifest.Entries is null || manifest.Months is null) return false;
             var allMonths = context.Storage.ListKeys(RecoveryAttemptStorageNamespace).OrderBy(x => x, StringComparer.Ordinal).ToArray();
             var expectedMonths = manifest.Months.OrderBy(x => x.Month, StringComparer.Ordinal).ToArray();
             if (allMonths.Length != expectedMonths.Length ||
@@ -1025,6 +1320,7 @@ internal static partial class AIrhythmDataState
             || AIrhythmRecoveryEvidencePolicy.IsDefective(newQuality);
         return saved with
         {
+            ArchiveOwned = saved.ArchiveOwned || current.ArchiveOwned,
             // A newer unknown or incomplete "success" must not erase a proven failure.
             Result = terminalCorrection && !string.IsNullOrWhiteSpace(current.Result) ? current.Result : saved.Result,
             EndReason = terminalCorrection && !string.IsNullOrWhiteSpace(current.EndReason)
@@ -1046,15 +1342,62 @@ internal static partial class AIrhythmDataState
         };
     }
 
+    // A projection belongs to an immutable array, never to an item count or a timestamp.
+    // A correction creates a new array even when the number of recordings stays unchanged.
+    private sealed class RecoveryFacts
+    {
+        internal readonly HashSet<string> Keys = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly TvAirRecordingHistoryDto[] Clean;
+        internal readonly TvAirRecordingHistoryDto[] Defective;
+        internal readonly DateTimeOffset? Cutoff;
+
+        internal RecoveryFacts(IEnumerable<TvAirRecordingHistoryDto> rows, DateTimeOffset? cutoff)
+        {
+            Cutoff = cutoff;
+            var clean = new List<TvAirRecordingHistoryDto>();
+            var defective = new List<TvAirRecordingHistoryDto>();
+            foreach (var row in rows)
+            {
+                if (!row.ResultFinalized || (cutoff is not null && (row.ActualStart ?? row.Start) < cutoff.Value)) continue;
+                var key = UsageRecordingIdentity(row);
+                if (key.Length == 0 || !Keys.Add(key)) continue;
+                if (AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(row)) clean.Add(row);
+                if (AIrhythmRecoveryEvidencePolicy.IsDefective(row)) defective.Add(row);
+            }
+            Clean = clean.ToArray();
+            Defective = defective.ToArray();
+        }
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TvAirRecordingHistoryDto[], RecoveryFacts> RecoveryViews = new();
+
+    private static RecoveryFacts RecoveryFactsFor(IReadOnlyList<TvAirRecordingHistoryDto> rows, DateTimeOffset? cutoff)
+    {
+        if (rows is TvAirRecordingHistoryDto[] array)
+        {
+            var cached = RecoveryViews.GetValue(array, values => new RecoveryFacts(values, cutoff));
+            if (cached.Cutoff == cutoff) return cached;
+        }
+        return new RecoveryFacts(rows, cutoff);
+    }
+
     private static TvAirRecordingHistoryDto[] VerifiedRecoveryCleanHistory(
         IReadOnlyList<TvAirRecordingHistoryDto> durableHistory,
         IReadOnlyList<TvAirRecordingHistoryDto> hostHistory, DateTimeOffset? resetCutoff)
-        => durableHistory.Concat(hostHistory)
-            .Where(x => x.ResultFinalized && (resetCutoff is null || (x.ActualStart ?? x.Start) >= resetCutoff.Value))
-            .GroupBy(UsageRecordingIdentity, StringComparer.OrdinalIgnoreCase)
-            .Where(g => g.Key.Length > 0)
-            .Select(g => g.First()) // reconciled persistent recording fact precedes raw Host projection
-            .Where(AIrhythmRecoveryEvidencePolicy.IsVerifiedClean).ToArray();
+    {
+        var durable = RecoveryFactsFor(durableHistory, resetCutoff);
+        HashSet<string>? seen = null;
+        List<TvAirRecordingHistoryDto>? extra = null;
+        foreach (var row in hostHistory)
+        {
+            if (!row.ResultFinalized || (resetCutoff is not null && (row.ActualStart ?? row.Start) < resetCutoff.Value)) continue;
+            var key = UsageRecordingIdentity(row);
+            if (key.Length == 0 || durable.Keys.Contains(key)
+                || !(seen ??= new(StringComparer.OrdinalIgnoreCase)).Add(key)) continue;
+            if (AIrhythmRecoveryEvidencePolicy.IsVerifiedClean(row)) (extra ??= new()).Add(row);
+        }
+        return extra is null ? durable.Clean : durable.Clean.Concat(extra).ToArray();
+    }
 
     private static void MergeRecoveryAttempts(ITvAirPluginRuntimeContext context,
         IReadOnlyList<TvAirRecordingHistoryDto> hostHistory,
@@ -1152,23 +1495,41 @@ internal static partial class AIrhythmDataState
         // reservation-origin eligibility: that restriction applies to learning, not to repair evidence.
         // Include clean finalized corrections ONLY to update an already persisted failed attempt.
         // A first-time clean result never creates a recovery attempt.
-        var candidates = (durableHistory ?? Array.Empty<TvAirRecordingHistoryDto>()).Where(x => x.ResultFinalized)
-            .Concat(hostHistory.Where(x => x.ResultFinalized));
         var resetCutoff = GetDataResetCutoff(context);
         lock (Gate)
         {
             // Re-read the authoritative in-memory facts inside the mutation lock so a clean
             // recording committed during a concurrent Capture cannot be missed by journal intake.
             if (!_recordingFactsLoaded || RecordingFactsDirtyMonths.Count != 0) return;
-            var currentRecordingFacts = RecordingFacts.Values.Where(x => x.ResultFinalized)
-                .Select(FromRecordingFact).ToArray();
+            var currentRecordingFacts = FinalizedView();
             var recoveryResolution = new AIrhythmRecommendationEngine.RecoveryResolutionIndex(
                 VerifiedRecoveryCleanHistory(currentRecordingFacts, hostHistory, resetCutoff));
             // Pending writes remain authoritative during the loop. The verified sidecar is stable under Gate.
             var indexedIdentities = _recoveryLazyIndexed
                 ? _verifiedRecoveryLookup.Select(entry => entry.Identity).ToHashSet(StringComparer.OrdinalIgnoreCase)
                 : null;
-            foreach (var item in candidates)
+            // Revisit every defect and every existing journal key (including later
+            // clean corrections), without walking unrelated successful recordings.
+            IEnumerable<TvAirRecordingHistoryDto> DurableCandidates()
+            {
+                if (durableHistory is null) yield break;
+                var journalKeys = new HashSet<string>(RecoveryAttempts.Keys, StringComparer.OrdinalIgnoreCase);
+                if (indexedIdentities is not null) journalKeys.UnionWith(indexedIdentities);
+                foreach (var defect in RecoveryFactsFor(currentRecordingFacts, resetCutoff).Defective)
+                {
+                    journalKeys.Remove(UsageRecordingIdentity(defect));
+                    yield return defect;
+                }
+                foreach (var key in journalKeys)
+                    if (RecordingFacts.TryGetValue(key, out var fact) && fact.ResultFinalized)
+                        yield return FromRecordingFact(fact);
+            }
+            // A committed archive delta is already represented by currentRecordingFacts.
+            // Keep event-only intake and any genuinely missing Host rows.
+            var persistedKeys = durableHistory is null ? null : RecoveryFactsFor(currentRecordingFacts, resetCutoff).Keys;
+            var newHostRows = hostHistory.Where(x => x.ResultFinalized)
+                .Where(x => persistedKeys is null || !persistedKeys.Contains(UsageRecordingIdentity(x)));
+            foreach (var item in DurableCandidates().Concat(newHostRows))
             {
                 if (string.IsNullOrWhiteSpace(item.ProgramTitle)
                     || (resetCutoff is not null && (item.ActualStart ?? item.Start) < resetCutoff.Value)) continue;
@@ -1195,7 +1556,8 @@ internal static partial class AIrhythmDataState
                     item.QualityDataAvailable, item.QualitySource ?? "",
                     item.Succeeded, item.ResultFinalized, item.QualityCompleteness ?? "", item.Genre ?? "",
                     item.ReservationId ?? "", item.RecordingId ?? "",
-                    item.TargetServiceScrambleCount);
+                    item.TargetServiceScrambleCount,
+                    RecordingFacts.TryGetValue(identity, out var recorded) && recorded.ArchiveOwned);
                 var rowMonth = row.Start.ToString("yyyy-MM", CultureInfo.InvariantCulture);
                 if (_recoveryLazyIndexed && !RecoveryAttemptsByMonth.ContainsKey(rowMonth))
                 {
@@ -1299,7 +1661,7 @@ internal static partial class AIrhythmDataState
                     var baseManifest = old.Succeeded && old.Value?.Value is not null
                         ? JsonSerializer.Deserialize<AIrhythmRecoveryLookupManifest>(old.Value.Value.ToString() ?? "", JsonOptions)
                         : null;
-                    if (baseManifest?.SchemaVersion != 2 || baseManifest.Months is null)
+                    if (baseManifest?.SchemaVersion != RecoveryLookupSchema || baseManifest.Months is null)
                         throw new InvalidOperationException("Recovery prewrite manifest unreadable");
                     var oldFingerprint = baseManifest.Months.FirstOrDefault(x => x.Month == month);
                     var canonical = context.Storage.Get(RecoveryAttemptStorageNamespace, month);
@@ -1404,7 +1766,7 @@ internal static partial class AIrhythmDataState
             WriteDeveloperLog($"RECOVERY_JOURNAL_ENTRY station={row.ServiceName} programme={row.ProgramTitle} scheduled={row.ScheduledStartTime:yyyy-MM-dd HH:mm} result={(verifiedWriteMonths.Contains(month) ? "VERIFIED_MONTH_READBACK" : "PENDING_RETRY")} source=finalized_recording_quality automaticReservation=False preferenceMutation=False");
         }
         int total;
-        lock (Gate) total = _recoveryLazyIndexed ? _recoveryIndexedTotal + RecoveryAttempts.Values.Count(x => !_verifiedRecoveryLookup.Any(e => string.Equals(e.Identity, x.Identity, StringComparison.OrdinalIgnoreCase))) : RecoveryAttempts.Count;
+        lock (Gate) total = RecoveryJournalCount();
         if (previouslyPersisted > 0 || added > 0)
         {
         var identified = 0;
@@ -1446,7 +1808,7 @@ internal static partial class AIrhythmDataState
                 .OrderBy(row => row.Month, StringComparer.Ordinal)
                 .ThenBy(row => row.Identity, StringComparer.Ordinal).ToArray();
         }
-        // 外部情報 — Schema 2 binds every monthly canonical payload to the expendable lookup. Checksum verification
+        // 外部情報 — Schema 3 rebuilds short episode keys and binds every monthly canonical payload to the expendable lookup. Checksum verification
         // is observational only: never repair or overwrite a source month. A future lazy loader must verify
         // these fingerprints before trusting index-only reads.
         AIrhythmRecoveryMonthFingerprint[] fingerprints;
@@ -1502,7 +1864,7 @@ internal static partial class AIrhythmDataState
             #endif
             return;
         }
-        var expected = JsonSerializer.Serialize(new AIrhythmRecoveryLookupManifest(2, entries, fingerprints), JsonOptions);
+        var expected = JsonSerializer.Serialize(new AIrhythmRecoveryLookupManifest(RecoveryLookupSchema, entries, fingerprints), JsonOptions);
         var status = "matched";
         try
         {
@@ -1538,7 +1900,7 @@ internal static partial class AIrhythmDataState
         }
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         WriteDeveloperLog($"RECOVERY_LOOKUP_FINGERPRINT result={(status == "matched" || status == "rebuilt_verified" ? "VERIFIED" : "DEFERRED")} months={fingerprints.Length} rows={fingerprints.Sum(x => x.RowCount)} hash=SHA256 canonicalMutation=False lazyLoad={_recoveryLazyIndexed}");
-        WriteDeveloperLog($"RECOVERY_LOOKUP_SIDECAR result={status} schema=2 indexedAttempts={entries.Length} identified={entries.Count(x => x.EpisodeKey.Length != 0)} unresolved={entries.Count(x => x.EpisodeKey.Length == 0)} months={entries.Select(x => x.Month).Distinct(StringComparer.Ordinal).Count()} source=authoritative_recovery_months changedJournalMonth={journalMonthChanged} journalMutation=False reservationMutation=False lazyLoad={(_recoveryLazyIndexed ? "verified_index_only" : "fallback_all_months")} epgSelection=verified_sidecar_identity_or_full_fallback");
+        WriteDeveloperLog($"RECOVERY_LOOKUP_SIDECAR result={status} schema={RecoveryLookupSchema} indexedAttempts={entries.Length} identified={entries.Count(x => x.EpisodeKey.Length != 0)} unresolved={entries.Count(x => x.EpisodeKey.Length == 0)} months={entries.Select(x => x.Month).Distinct(StringComparer.Ordinal).Count()} source=authoritative_recovery_months changedJournalMonth={journalMonthChanged} journalMutation=False reservationMutation=False lazyLoad={(_recoveryLazyIndexed ? "verified_index_only" : "fallback_all_months")} epgSelection=verified_sidecar_identity_or_full_fallback");
 #endif
     }
 
@@ -1561,7 +1923,16 @@ internal static partial class AIrhythmDataState
     private static int ReconcileRecordingOrigins(
         ITvAirPluginRuntimeContext context, IReadOnlyList<TvAirReservationDto> reservations)
     {
-        if (!EnsureRecordingFactsLoaded(context)) return 0;
+        lock (RecordingFactsPersistenceGate)
+        {
+            if (!EnsureRecordingFactsLoaded(context)) return 0;
+            return ReconcileIndexedOrigins(context, reservations);
+        }
+    }
+
+    private static int ReconcileIndexedOrigins(
+        ITvAirPluginRuntimeContext context, IReadOnlyList<TvAirReservationDto> reservations)
+    {
         var byId = reservations.Where(x => !string.IsNullOrWhiteSpace(x.ReservationId))
             .GroupBy(x => x.ReservationId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(x => x.Key, x => x.ToArray(), StringComparer.OrdinalIgnoreCase);
@@ -1569,8 +1940,12 @@ internal static partial class AIrhythmDataState
         var changed = 0;
         lock (Gate)
         {
-            foreach (var pair in RecordingFacts.ToArray())
+            var inspect = new HashSet<string>(PendingOriginChecks, StringComparer.OrdinalIgnoreCase);
+            foreach (var id in byId.Keys.Concat(RecoveryOriginsById.Keys))
+                if (FactsByReservation.TryGetValue(id, out var matches)) inspect.UnionWith(matches);
+            foreach (var key in inspect)
             {
+                var pair = new KeyValuePair<string, AIrhythmRecordingFact>(key, RecordingFacts[key]);
                 var fact = pair.Value;
                 if (byId.TryGetValue(fact.ReservationId, out var candidates))
                 {
@@ -1614,11 +1989,13 @@ internal static partial class AIrhythmDataState
                 if (fact != pair.Value)
                 {
                     RecordingFacts[pair.Key] = fact;
+                    _admittedView = _finalizedView = null;
                     months.Add(RecordingFactMonthKey(fact));
                     _recordingFactsGeneration++;
                     changed++;
                 }
             }
+            PendingOriginChecks.Clear();
         }
         PersistRecordingFactChunks(context, months);
         bool usageChanged;
@@ -1658,8 +2035,16 @@ internal static partial class AIrhythmDataState
         IEnumerable<TvAirRecordingHistoryDto> source,
         IReadOnlyList<TvAirReservationDto>? reservationRecords = null)
     {
-        if (!EnsureRecordingFactsLoaded(context))
-            return 0;
+        lock (RecordingFactsPersistenceGate)
+        {
+            if (!EnsureRecordingFactsLoaded(context)) return 0;
+            return MergeRecordingRows(context, source, reservationRecords);
+        }
+    }
+
+    private static int MergeRecordingRows(ITvAirPluginRuntimeContext context,
+        IEnumerable<TvAirRecordingHistoryDto> source, IReadOnlyList<TvAirReservationDto>? reservationRecords, bool archive = false)
+    {
         var resetCutoff = GetDataResetCutoff(context);
         // Resolve original service and occurrence before attaching provenance; a reused ID is not proof.
         var reservationsById = (reservationRecords ?? Array.Empty<TvAirReservationDto>())
@@ -1677,23 +2062,50 @@ internal static partial class AIrhythmDataState
         {
             foreach (var item in source)
             {
-                if (!item.ResultFinalized || string.IsNullOrWhiteSpace(item.ProgramTitle))
+                if (!item.ResultFinalized || (!archive && string.IsNullOrWhiteSpace(item.ProgramTitle)))
                     continue;
                 if (resetCutoff is not null && (item.ActualStart ?? item.Start) < resetCutoff.Value)
                     continue;
                 TvAirReservationDto? matchingReservation = null;
                 if (!string.IsNullOrWhiteSpace(item.ReservationId)
                     && reservationsById.TryGetValue(item.ReservationId, out var candidates))
-                    matchingReservation = FindVerifiedRecordingOrigin(item, candidates);
+                    matchingReservation = FindVerifiedRecordingOrigin(item, candidates,
+                        RecordingFacts.GetValueOrDefault(UsageRecordingIdentity(item))?.ReservationCreatedAt);
                 // Preserve raw verified/excluded and unresolved recording facts without teaching from them.
                 // The common admission gate alone owns all productive snapshots and aggregates.
                 var fact = ToRecordingFact(item, matchingReservation);
+                if (archive) fact = fact with { ArchiveOwned = true };
                 if (fact.Identity.Length == 0)
                     continue;
                 RecordingFacts.TryGetValue(fact.Identity, out var existing);
                 if (existing is not null)
                 {
-                    if (HasRecordingFactMetadataConflict(existing, fact))
+                    if (archive && string.Equals(existing.ReservationId, fact.ReservationId, StringComparison.Ordinal)
+                        && existing.ScheduledStartTime == fact.ScheduledStartTime)
+                    {
+                        if (string.IsNullOrWhiteSpace(fact.ProgramTitle))
+                            fact = fact with { ProgramTitle = existing.ProgramTitle };
+                        if (RecordingFactMonthKey(fact) == RecordingFactMonthKey(existing)
+                            && fact.ProgramTitle == existing.ProgramTitle)
+                        {
+                            // Null means the Host has no saved details. Keep the verified
+                            // local source rather than replacing it with today's EPG.
+                            if (existing.Archive is not null && fact.Summary is null
+                                && fact.Detail is null && fact.ExtendedItems is null)
+                                fact = fact with { Archive = existing.Archive };
+                            else if (existing.Archive is null)
+                                fact = fact with { Summary = fact.Summary ?? existing.Summary,
+                                    Detail = fact.Detail ?? existing.Detail, ExtendedItems = fact.ExtendedItems ?? existing.ExtendedItems };
+                        }
+                        // The ledger owns terminal fields; retain verified local provenance
+                        // for this occurrence even after the reservation window expires.
+                        if (fact.ReservationCreatedAt is null && existing.ReservationCreatedAt is not null)
+                            fact = fact with { ReservationCreatedAt = existing.ReservationCreatedAt };
+                        if (!fact.ReservationOriginKnown && existing.ReservationOriginKnown)
+                            fact = fact with { ReservationOriginKnown = true, ReservationIntent = existing.ReservationIntent,
+                                ReservationSource = existing.ReservationSource, ReservationCreatedAt = existing.ReservationCreatedAt };
+                    }
+                    else if (HasRecordingFactMetadataConflict(existing, fact))
                     {
                         // 録画実績・復旧 — Never import an apparently unrelated programme into the month, quality history or
                         // recommendation evidence.
@@ -1704,13 +2116,14 @@ internal static partial class AIrhythmDataState
 #endif
                         continue;
                     }
-                    fact = MergeRecordingFactMetadata(existing, fact);
+                    else fact = MergeRecordingFactMetadata(existing, fact);
                 }
                 if (existing == fact)
                     continue;
                 if (existing is not null)
                     changedMonths.Add(RecordingFactMonthKey(existing));
                 RecordingFacts[fact.Identity] = fact;
+                IndexFact(fact, existing);
                 _recordingFactsGeneration++;
                 changedMonths.Add(RecordingFactMonthKey(fact));
                 changed++;
@@ -1745,8 +2158,20 @@ internal static partial class AIrhythmDataState
     {
         if (!EnsureRecordingFactsLoaded(context)) return Array.Empty<TvAirRecordingHistoryDto>();
         lock (Gate)
-            return RecordingFacts.Values.Where(x => x.ResultFinalized)
-                .Select(FromRecordingFact).ToArray();
+            return FinalizedView();
+    }
+
+    private static HashSet<string> RecoveryEpisodeCoverage(IReadOnlyList<TvAirProgramEventDto> future)
+    {
+        var numbers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var programme in future)
+        {
+            if (TryRecoveryEpisodeKey(programme.Title, out var key))
+                numbers.Add(key[(key.LastIndexOf('#') + 1)..]);
+            if (TryRecoveryMultiEpisodeRange(programme.Title, out _, out var first, out var last))
+                for (int n = first; n <= last; n++) numbers.Add(n.ToString(CultureInfo.InvariantCulture));
+        }
+        return numbers;
     }
 
     // Journal rows are retained independently of positive learning. Read only relevant months from
@@ -1770,13 +2195,7 @@ internal static partial class AIrhythmDataState
         foreach (var row in pending) rows[row.Identity] = row;
         if (lazy)
         {
-            var numbers = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var e in future)
-                if (TryRecoveryEpisodeKey(e.Title, out var key))
-                {
-                    var separator = key.LastIndexOf('#');
-                    if (separator >= 0) numbers.Add(key[(separator + 1)..]);
-                }
+            var numbers = RecoveryEpisodeCoverage(future);
             var months = indexed.Where(e => e.EpisodeKey.Length == 0
                     || (e.EpisodeKey.LastIndexOf('#') is var separator && separator >= 0
                         && numbers.Contains(e.EpisodeKey[(separator + 1)..])))
@@ -1790,11 +2209,12 @@ internal static partial class AIrhythmDataState
                     return Array.Empty<TvAirRecordingHistoryDto>();
                 var manifest = JsonSerializer.Deserialize<AIrhythmRecoveryLookupManifest>(
                     manifestEntry.Value.Value.ToString() ?? "", JsonOptions);
-                if (manifest?.SchemaVersion != 2 || manifest.Months is null)
+                if (manifest?.SchemaVersion != RecoveryLookupSchema || manifest.Months is null)
                     return Array.Empty<TvAirRecordingHistoryDto>();
+                var byMonth = manifest.Months.ToDictionary(x => x.Month, StringComparer.Ordinal);
                 foreach (var month in months)
                 {
-                    var evidence = manifest.Months.FirstOrDefault(x => x.Month == month);
+                    if (!byMonth.TryGetValue(month, out var evidence)) return Array.Empty<TvAirRecordingHistoryDto>();
                     var actual = context.Storage.Get(RecoveryAttemptStorageNamespace, month);
                     if (evidence is null || !actual.Succeeded || actual.Value?.Value is null)
                         return Array.Empty<TvAirRecordingHistoryDto>();
@@ -1815,7 +2235,9 @@ internal static partial class AIrhythmDataState
             catch (Exception) { return Array.Empty<TvAirRecordingHistoryDto>(); }
         }
         var cutoff = GetDataResetCutoff(context);
-        return rows.Values.Where(x => cutoff is null || x.Start >= cutoff.Value)
+        lock (Gate)
+            return rows.Values.Where(x => !x.ArchiveOwned || RecordingFacts.ContainsKey(CanonicalRecoveryAttemptIdentity(x)))
+            .Where(x => cutoff is null || x.Start >= cutoff.Value)
             .Select(FromRecoveryAttempt).Where(AIrhythmRecoveryEvidencePolicy.IsDefective)
             .ToArray();
     }
@@ -1826,23 +2248,24 @@ internal static partial class AIrhythmDataState
         IReadOnlyList<TvAirReservationDto> reservationRecords,
         out int seeded)
     {
-        var latest = hostHistory.ToArray();
-        seeded = MergeFinalizedRecordingFacts(context, latest, reservationRecords);
+        // The verified archive transaction has already projected this delta.
+        seeded = hostHistory.Count();
         ReconcileRecordingOrigins(context, reservationRecords);
         bool loaded;
         TvAirRecordingHistoryDto[] facts;
         lock (Gate)
         {
             loaded = _recordingFactsLoaded;
-            facts = loaded ? RecordingFacts.Values.Where(IsAdmittedRecordingFact)
-                .Select(FromRecordingFact).ToArray() : Array.Empty<TvAirRecordingHistoryDto>();
+            facts = loaded ? (_admittedView ??= RecordingFacts.Values.Where(IsAdmittedRecordingFact)
+                .Select(FromRecordingFact).OrderByDescending(x => x.ActualStart ?? x.Start).ToArray())
+                : Array.Empty<TvAirRecordingHistoryDto>();
         }
         if (loaded)
         {
             // 録画実績・復旧 — Retry an incomplete save even when no new recording facts have arrived.
             PersistRecordingFactChunks(context, Array.Empty<string>());
             ReconcileFinalizedRecordingUsage(context, facts, "history_snapshot");
-            return facts.OrderByDescending(x => x.ActualStart ?? x.Start).ToArray();
+            return facts;
         }
         // A failed persistent read must not turn unknown Host history into preference evidence.
         return Array.Empty<TvAirRecordingHistoryDto>();

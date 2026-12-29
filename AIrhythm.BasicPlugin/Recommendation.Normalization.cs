@@ -33,6 +33,7 @@ internal static partial class AIrhythmRecommendationEngine
     private static readonly object HistoryEvidenceGate = new();
     private static AIrhythmHistoryEvidenceSignature[] CachedHistoryEvidenceSignatures = Array.Empty<AIrhythmHistoryEvidenceSignature>();
     private static AIrhythmHistoryEvidenceItem[] CachedHistoryEvidence = Array.Empty<AIrhythmHistoryEvidenceItem>();
+    private static WeakReference<IReadOnlyList<TvAirRecordingHistoryDto>>? CachedAdmittedHistory;
     private static string CachedHistoryEvidenceIdentityFingerprint = string.Empty;
 
     private readonly record struct AIrhythmHistoryEvidenceSignature(
@@ -61,6 +62,7 @@ internal static partial class AIrhythmRecommendationEngine
     private static IReadOnlyList<AIrhythmHistoryEvidenceItem> GetHistoryEvidence(IReadOnlyList<TvAirRecordingHistoryDto> history, AIrhythmEvidenceIdentityContext identityContext)
     {
         var identityFingerprint = BuildEvidenceIdentityFingerprint(identityContext);
+        var admitted = AIrhythmDataState.IsCurrentAdmittedView(history);
         lock (HistoryEvidenceGate)
         {
             var previousCount = CachedHistoryEvidence.Length;
@@ -71,10 +73,14 @@ internal static partial class AIrhythmRecommendationEngine
                 && CachedHistoryEvidenceSignatures.Length == history.Count
                 && CachedHistoryEvidence.Length == history.Count)
             {
+                if (admitted && CachedAdmittedHistory is not null && CachedAdmittedHistory.TryGetTarget(out var view)
+                    && ReferenceEquals(view, history)) return CachedHistoryEvidence;
                 var unchanged = true;
                 for (var i = 0; i < history.Count; i++)
                 {
-                    if (!HistoryEvidenceMatches(CachedHistoryEvidenceSignatures[i], history[i]))
+                    if (!HistoryEvidenceMatches(CachedHistoryEvidenceSignatures[i], history[i])
+                        || !CachedHistoryEvidence[i].Start.EqualsExact(history[i].ActualStart ?? history[i].Start)
+                        || CachedHistoryEvidence[i].CausalIdentity != AIrhythmDataState.RecordingEvidenceCausalIdentity(history[i]))
                     {
                         unchanged = false;
                         missReason = "history_changed";
@@ -83,10 +89,20 @@ internal static partial class AIrhythmRecommendationEngine
                 }
                 if (unchanged)
                 {
+                    if (admitted) CachedAdmittedHistory = new(history);
                     return CachedHistoryEvidence;
                 }
             }
 
+            // Stable rows survive insertions, deletions and reorderings. Reuse requires
+            // an unchanged decision context and the same causal origin.
+            Dictionary<AIrhythmHistoryEvidenceSignature, AIrhythmHistoryEvidenceItem>? prior = null;
+            if (CachedHistoryEvidenceIdentityFingerprint == identityFingerprint && previousCount != 0)
+            {
+                prior = new(previousCount);
+                for (var row = 0; row < previousCount; row++)
+                    prior.TryAdd(CachedHistoryEvidenceSignatures[row], CachedHistoryEvidence[row]);
+            }
             var signatures = new AIrhythmHistoryEvidenceSignature[history.Count];
             var evidence = new AIrhythmHistoryEvidenceItem[history.Count];
             for (var i = 0; i < history.Count; i++)
@@ -94,6 +110,13 @@ internal static partial class AIrhythmRecommendationEngine
                 var item = history[i];
                 var start = item.ActualStart ?? item.Start;
                 signatures[i] = HistoryEvidenceSignatureOf(item, start);
+                if (prior is not null && prior.TryGetValue(signatures[i], out var unchangedRow)
+                    && unchangedRow.Start.EqualsExact(start)
+                    && unchangedRow.CausalIdentity == AIrhythmDataState.RecordingEvidenceCausalIdentity(item))
+                {
+                    evidence[i] = unchangedRow;
+                    continue;
+                }
                 var facts = CanonicalEvidenceFacts(item, identityContext);
                 evidence[i] = new AIrhythmHistoryEvidenceItem(
                     start,
@@ -107,6 +130,7 @@ internal static partial class AIrhythmRecommendationEngine
                     facts.Terms);
             }
 
+            CachedAdmittedHistory = admitted ? new(history) : null;
             CachedHistoryEvidenceSignatures = signatures;
             CachedHistoryEvidence = evidence;
             CachedHistoryEvidenceIdentityFingerprint = identityFingerprint;
@@ -176,6 +200,7 @@ internal static partial class AIrhythmRecommendationEngine
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var renderStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
+        using var rulePatterns = new RenderRulePatterns();
         var normalizationLearnerShadow = RunNormalizationLearnerShadow(snapshot);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var learnerFinished = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -186,7 +211,7 @@ internal static partial class AIrhythmRecommendationEngine
         var identityFinished = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
-        AIrhythmDataState.WriteDeveloperLog($"COMMON_EVIDENCE_CANONICAL_CONTEXT numericServices={identityContext.NumericLocalValuesByService.Count} numericEvidenceServices={identityContext.NumericEvidenceValuesByService.Count} workAliases={identityContext.WorkAliases.Count} externalCanonicalTitles={identityContext.ExternalCanonicalTitles.Count} normalizationPromotions={identityContext.NormalizationPromotions.Count} consumers=score,localEvidence,selection,dashboard,discovery,search,interest,externalUserIntent workIdentity=canonical_single_source genre=NormalizeGenre terms=Tokens service=ServiceIdentity hour=canonical_hour timeBand=CanonicalTimeBand");
+        AIrhythmDataState.WriteDeveloperLog($"COMMON_EVIDENCE_CANONICAL_CONTEXT numericTitleGroups={identityContext.NumericLocalValuesByService.Count} numericEvidenceGroups={identityContext.NumericEvidenceValuesByService.Count} workAliases={identityContext.WorkAliases.Count} externalCanonicalTitles={identityContext.ExternalCanonicalTitles.Count} normalizationPromotions={identityContext.NormalizationPromotions.Count} consumers=score,localEvidence,selection,dashboard,discovery,search,interest,externalUserIntent workIdentity=canonical_single_source genre=raw_per_airing terms=Tokens service=ServiceIdentity hour=canonical_hour timeBand=CanonicalTimeBand");
 #endif
         var allRecommendations = GetOrBuildScoreResult(snapshot, identityContext, interestSignals);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
@@ -208,10 +233,10 @@ internal static partial class AIrhythmRecommendationEngine
             .ToArray();
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         static string Distribution(IEnumerable<AIrhythmRecommendation> population)
-            => string.Join(",", population.Select(x => RecommendationGenreFamily(x.Genre))
+            => string.Join(",", population.Select(x => RawGenre(x.Genre))
                 .Where(g => g.Length > 0)
-                .GroupBy(g => g, StringComparer.OrdinalIgnoreCase)
-                .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(g => g, StringComparer.Ordinal)
+                .OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
                 .Select(g => $"{g.Key}:{g.Count()}"));
         AIrhythmDataState.WriteDeveloperLog(
             $"DISCOVERY_ADMISSION_GENRE_AUDIT scored={recommendationEligible.Length} admitted={recommendationDiscoveryPool.Length} admittedGenres=[{Distribution(recommendationDiscoveryPool)}] allScoredGenres=[{Distribution(recommendationEligible)}] meanRelevance={recommendationDiscoveryPool.Select(x => x.EvidenceRelevance).DefaultIfEmpty(0.0d).Average():0.000} provenance=canonical_scored_genre decision=continuous_independent_behavior_evidence scoreMutation=inside_common_scoring preferenceMutation=False");
@@ -239,9 +264,11 @@ internal static partial class AIrhythmRecommendationEngine
             ? $"おすすめ候補 {recommendationEligible.Length}件・{DateTimeOffset.Now:HH:mm} 更新"
             : AIrhythmHtml.Encode(snapshot.Error);
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
+        if (identityContext.WorkAliases is WorkAliasTable auditTable)
+            auditTable.Boundaries.Audit(snapshot, identityContext, allRecommendations, recommendations);
         AIrhythmDataState.WriteDeveloperLog($"CANONICAL_FACT_CACHE hits={identityContext.CanonicalFactsHits} misses={identityContext.CanonicalFactsMisses} programCached={identityContext.ProgramFactsCount} reservationCached={identityContext.ReservationFactsCount} historyCached={identityContext.HistoryFactsCount} scope=single_render_snapshot semantics=unchanged");
         AIrhythmDataState.WriteDeveloperLog($"BROADCAST_TITLE_EVIDENCE_CACHE hits={identityContext.BroadcastTitleHits} misses={identityContext.BroadcastTitleMisses} cached={identityContext.BroadcastTitles.Count} scope=single_render_snapshot provenance=title_only evidenceDecision=per_broadcast semantics=unchanged");
-        AIrhythmDataState.WriteDeveloperLog($"LOCAL_WORK_KEY_CACHE hits={identityContext.LocalWorkKeyCacheHits} misses={identityContext.LocalWorkKeyCacheMisses} cached={identityContext.LocalWorkKeys.Count} scope=single_render_snapshot key=title_shared_except_trailing_parenthesis_service_scope semantics=unchanged");
+        AIrhythmDataState.WriteDeveloperLog($"LOCAL_WORK_KEY_CACHE hits={identityContext.LocalWorkKeyCacheHits} misses={identityContext.LocalWorkKeyCacheMisses} cached={identityContext.LocalWorkKeys.Count} scope=single_render_snapshot key=title_shared");
         AIrhythmDataState.WriteDeveloperLog($"LOCAL_WORK_KEY_ALLOCATION_DETAIL canonicalHits={identityContext.CanonicalLocalWorkKeyHitCalls} canonicalHitBytes={identityContext.CanonicalLocalWorkKeyHitBytes} canonicalMisses={identityContext.CanonicalLocalWorkKeyMissCalls} canonicalMissBytes={identityContext.CanonicalLocalWorkKeyMissBytes} canonicalTotalBytes={identityContext.CanonicalLocalWorkKeyHitBytes + identityContext.CanonicalLocalWorkKeyMissBytes} scope=canonical_facts_across_render_snapshot allocationScope=current_thread_exact measurement=existing_outer_probe_no_extra_gc_probe cacheBranch=miss_counter_delta semantics=unchanged");
         AIrhythmDataState.WriteDeveloperLog($"LOCAL_EPISODE_IDENTITY_CACHE hits={identityContext.LocalEpisodeIdentityCacheHits} misses={identityContext.LocalEpisodeIdentityCacheMisses} cached={identityContext.LocalEpisodeIdentities.Count} scope=single_render_snapshot key=title_plus_service negativeResultsCached=True continuityTimeComparisonCached=False semantics=unchanged");
 #endif
@@ -477,14 +504,16 @@ internal static partial class AIrhythmRecommendationEngine
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var titlesTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
+        var observationDate = DateOnly.FromDateTime(DateTime.Now);
         var currentSource = snapshot.Events
             .Select(x => x.Title ?? string.Empty)
             .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.Ordinal)
             .Select(NormalizationLearnerComparableTitle)
             .Where(x => x.Length >= 6)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
-        var observationDays = AIrhythmDataState.ObserveNormalizationLearnerTitles(currentSource, out var persistedTitles);
+        var observationDays = AIrhythmDataState.ObserveNormalizationLearnerTitles(observationDate, currentSource, out var persistedTitles);
         var source = currentSource
             .Concat(observationDays.Keys)
             .Distinct(StringComparer.Ordinal)
@@ -507,6 +536,9 @@ internal static partial class AIrhythmRecommendationEngine
         var structureTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
         var structural = GetNormalizationStructuralCandidates(source);
+        // The structural cache accepts only an exact ordinal sequence match.
+        // Use that immutable generation in every later projection.
+        source = structural.Source;
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
         var prefixRows = structural.Prefix;
         var coreRows = structural.Recurring;
@@ -526,6 +558,7 @@ internal static partial class AIrhythmRecommendationEngine
         var longTermTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
         var longTermHistory = AIrhythmDataState.ObserveNormalizationLearnerLongTermFeatures(
+            observationDate,
             externallyAssessedRows.Select(x => new NormalizationLearnerLongTermSignal(
                 $"{x.Kind}:{x.LearnedWork}", x.Kind.ToString(), x.LearnedWork, x.Confidence, x.RoleFitness,
                 x.PopulationQuality, x.CollisionRate, x.BoundaryIntrusionScore, x.RelationToCurrent, x.QualityIssue,
@@ -535,6 +568,7 @@ internal static partial class AIrhythmRecommendationEngine
         var hypothesesTick = System.Diagnostics.Stopwatch.GetTimestamp();
 #endif
         var hypothesisHistory = AIrhythmDataState.ObserveNormalizationLearnerHypotheses(
+            observationDate,
             longTermRows.Select(x => new NormalizationLearnerHypothesisSignal(
                 $"{x.Kind}:{x.LearnedWork}", x.Kind.ToString(), x.LearnedWork, x.Decision,
                 x.Confidence, x.RoleFitness, x.RelationToCurrent, x.DistinctCanonicalWorks)));
@@ -705,11 +739,10 @@ internal static partial class AIrhythmRecommendationEngine
         }
 
         var proposals = new Dictionary<string, List<NormalizationLearnerShadowRow>>(StringComparer.Ordinal);
-        foreach (var title in source)
+        foreach (var entry in LearnerTitleProjection.For(source).Rows)
         {
-            var aliasKey = CompactIdentity(title);
-            if (aliasKey.Length == 0)
-                continue;
+            var title = entry.Title;
+            var aliasKey = entry.Compact;
 
             var candidates = new List<(int Ordinal, string LearnedKey, NormalizationLearnerShadowRow Row)>();
             var node = prefixes;
@@ -774,13 +807,8 @@ internal static partial class AIrhythmRecommendationEngine
     }
 
 
-    // 作品識別 — Learn an independent boundary from an established Work plus short-lived
-    // sibling broadcast parts. The EPG, reservation and recording dates are structural
-    // observations only; they do not create user-preference evidence. A stable second
-    // series/edition with one repeated Work key is deliberately NOT a sibling family.
+    // Count distinct titles independently of simulcasts and scheduling.
     private sealed record NormalizationFamilyTitle(string Key, string Work);
-    private sealed record NormalizationFamilyAiring(string Key, DateTimeOffset Start);
-
     private sealed class NormalizationFamilyPrefixNode
     {
         internal Dictionary<char, NormalizationFamilyPrefixNode> Children { get; } = new();
@@ -793,59 +821,41 @@ internal static partial class AIrhythmRecommendationEngine
         IReadOnlyList<TvAirRecordingHistoryDto> history,
         IReadOnlyList<TvAirReservationDto> reservations)
     {
-        var titles = source.Select(title =>
-            new NormalizationFamilyTitle(CompactIdentity(title), EvidenceSeriesKey(title)))
-            .Where(x => x.Key.Length >= 8 && x.Work.Length >= 8)
-            .GroupBy(x => x.Key, StringComparer.Ordinal)
-            .Select(g => g.First())
+        var titles = LearnerTitleProjection.For(source).Rows
+            .Where(x => x.Compact.Length >= 8 && x.CurrentWork.Length >= 8)
+            .DistinctBy(x => x.Compact, StringComparer.Ordinal)
+            .Select(x => new NormalizationFamilyTitle(x.Compact, x.CurrentWork))
             .ToArray();
 
-        // Strong roots need independently recorded broadcasts on multiple dates.
-        // Repeated EPG projections alone cannot establish a base programme.
-        var recordedRootDays = history
-            .Where(x => !string.IsNullOrWhiteSpace(x.ProgramTitle))
-            .GroupBy(x => EvidenceSeriesKey(NormalizationLearnerComparableTitle(x.ProgramTitle)), StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Select(x => DateOnly.FromDateTime((x.ActualStart ?? x.Start).Date))
-                .Distinct().Count(), StringComparer.Ordinal);
+        // Family support counts distinct compact keys, never airing multiplicity.
+        var historyTitles = history.Select(x => x.ProgramTitle).Distinct(StringComparer.Ordinal).ToArray();
+        var rootSupport = historyTitles
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Select(NormalizationLearnerComparableTitle)
+            .Distinct(StringComparer.Ordinal)
+            .GroupBy(x => EvidenceSeriesKey(x), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Select(x => CompactIdentity(x))
+                .Distinct(StringComparer.Ordinal).Count(), StringComparer.Ordinal);
         var rootKeys = titles.Where(x => x.Key.StartsWith(x.Work, StringComparison.Ordinal))
             .GroupBy(x => x.Work, StringComparer.Ordinal)
-            .Where(g => g.Count() >= 4 && recordedRootDays.TryGetValue(g.Key, out var days) && days >= 3)
+            .Where(g => g.Count() >= 4 && rootSupport.TryGetValue(g.Key, out var samples) && samples >= 3)
             .Select(g => g.Key)
             .ToHashSet(StringComparer.Ordinal);
         if (rootKeys.Count == 0)
             return Array.Empty<AIrhythmNormalizationPromotionSignal>();
 
-        var airings = events.Select(x => new NormalizationFamilyAiring(
-                CompactIdentity(NormalizationLearnerComparableTitle(x.Title)), x.Start))
-            .Concat(history.Select(x => new NormalizationFamilyAiring(
-                CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle)), x.ActualStart ?? x.Start)))
-            .Concat(reservations.Select(x => new NormalizationFamilyAiring(
-                CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle)), x.Start)))
-            .Where(x => x.Key.Length >= 8 && x.Start != default)
-            .DistinctBy(x => (x.Key, x.Start.UtcDateTime.Ticks))
-            .ToArray();
-        var airingsByTitle = airings.ToLookup(x => x.Key, StringComparer.Ordinal);
-        // Existing broadcast-form authority prevents promotional or cinematic
-        // derivatives from serving as cross-title family evidence.
-        var protectedTitleKeys = events.Where(x => BroadcastForm(x.Title) is "film" or "promotion")
-            .Select(x => CompactIdentity(NormalizationLearnerComparableTitle(x.Title)))
-            .Concat(history.Where(x => BroadcastForm(x.ProgramTitle) is "film" or "promotion")
-                .Select(x => CompactIdentity(NormalizationLearnerComparableTitle(x.ProgramTitle))))
-            .ToHashSet(StringComparer.Ordinal);
-        var rootAirings = new Dictionary<string, HashSet<DateOnly>>(StringComparer.Ordinal);
-        foreach (var title in titles.Where(x => rootKeys.Contains(x.Work)))
+        var broadcastTitles = events.Select(x => x.Title).Concat(historyTitles)
+            .Distinct(StringComparer.Ordinal).ToArray();
+        var observed = new HashSet<string>(StringComparer.Ordinal);
+        var protectedTitleKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in broadcastTitles)
         {
-            if (!rootAirings.TryGetValue(title.Work, out var days))
-                rootAirings[title.Work] = days = new HashSet<DateOnly>();
-            foreach (var airing in airingsByTitle[title.Key])
-                days.Add(DateOnly.FromDateTime(airing.Start.Date));
+            var key = CompactIdentity(NormalizationLearnerComparableTitle(raw));
+            observed.Add(key);
+            if (BroadcastForm(raw) is "film" or "promotion") protectedTitleKeys.Add(key);
         }
-        // An established family must recur on three broadcast dates. Repeated
-        // projections of one event and a single marathon do not establish a root.
-        rootKeys.RemoveWhere(key => !rootAirings.TryGetValue(key, out var days) || days.Count < 3);
-        if (rootKeys.Count == 0)
-            return Array.Empty<AIrhythmNormalizationPromotionSignal>();
-
+        foreach (var raw in reservations.Select(x => x.ProgramTitle).Distinct(StringComparer.Ordinal))
+            observed.Add(CompactIdentity(NormalizationLearnerComparableTitle(raw)));
         var tree = new NormalizationFamilyPrefixNode();
         foreach (var root in rootKeys)
         {
@@ -862,6 +872,7 @@ internal static partial class AIrhythmRecommendationEngine
         var siblings = new Dictionary<string, List<NormalizationFamilyTitle>>(StringComparer.Ordinal);
         foreach (var title in titles)
         {
+            if (!observed.Contains(title.Key)) continue;
             var node = tree;
             for (var i = 0; i < title.Key.Length; i++)
             {
@@ -900,31 +911,10 @@ internal static partial class AIrhythmRecommendationEngine
                 if (childOccurrences.Values.Any(count => count > 2))
                     continue;
 
-                var broadcastMembers = family.SelectMany(x => airingsByTitle[x.Key]
-                        .Select(a => (x.Key, x.Work, a.Start)))
-                    .OrderBy(x => x.Start)
-                    .ToArray();
-                // Do not promote historical lookalikes without observed broadcasts.
-                if (broadcastMembers.Length < 3)
-                    continue;
-                for (var first = 0; first < broadcastMembers.Length; first++)
-                {
-                    var end = first;
-                    while (end < broadcastMembers.Length
-                        && broadcastMembers[end].Start - broadcastMembers[first].Start <= TimeSpan.FromDays(7))
-                        end++;
-                    var matching = broadcastMembers[first..end]
-                        .GroupBy(x => x.Work, StringComparer.Ordinal)
-                        .Select(g => g.First())
-                        .ToArray();
-                    if (matching.Length < 3)
-                        continue;
-                    foreach (var member in matching)
-                        result.Add(new AIrhythmNormalizationPromotionSignal(
-                            member.Key, root, $"family:{root}", 0.95d,
-                            rootAirings[root].Count, rootAirings[root].Count, IndependentFamilyEvidence: true));
-                    break;
-                }
+                foreach (var member in family)
+                    result.Add(new AIrhythmNormalizationPromotionSignal(
+                        member.Key, root, $"title-family:{root}", 0.95d,
+                        0, 0, IndependentFamilyEvidence: true));
             }
         }
         return result
@@ -952,9 +942,11 @@ internal static partial class AIrhythmRecommendationEngine
             var wasObserved = model.ObservedComparableTitles.Contains(comparable);
             if (wasObserved) observed++;
 
+            var editionHead = IdentifyEdition(item.Title);
             var matches = model.Rows
-                .Where(row => compact.StartsWith(row.LearnedWork, StringComparison.Ordinal)
-                    || compact.Contains(row.LearnedWork, StringComparison.Ordinal))
+                .Where(row => editionHead is not null
+                    ? string.Equals(row.LearnedWork, editionHead.Key, StringComparison.Ordinal)
+                    : compact.Contains(row.LearnedWork, StringComparison.Ordinal))
                 .OrderByDescending(row => string.Equals(row.Decision, "validated", StringComparison.Ordinal))
                 .ThenBy(row => row.Decision.StartsWith("rejected_", StringComparison.Ordinal))
                 .ThenByDescending(row => row.Confidence)
@@ -1182,13 +1174,10 @@ internal static partial class AIrhythmRecommendationEngine
             if (title.Length < shingleLength)
                 continue;
 
-            var seen = new HashSet<NormalizationSixUnitKey>();
             for (var i = 0; i <= title.Length - shingleLength; i++)
             {
                 var shingle = title.AsSpan(i, shingleLength);
                 var key = NormalizationSixUnitKey.From(shingle);
-                if (!seen.Add(key))
-                    continue;
                 var allDigits = true;
                 var allWhitespace = true;
                 foreach (var unit in shingle)
@@ -1204,12 +1193,18 @@ internal static partial class AIrhythmRecommendationEngine
                     list = new List<int>();
                     postings[key] = list;
                 }
-                if (list.Count < maxPostingsPerShingle)
+                // Titles are visited in ascending order. A repeated shingle
+                // can only repeat the last posting, even at the saturation cap.
+                if (list.Count < maxPostingsPerShingle && (list.Count == 0 || list[^1] != index))
                     list.Add(index);
             }
         }
 
         var dedupe = new Dictionary<string, NormalizationLearnerCoreCandidate>(StringComparer.Ordinal);
+        // Overlapping seeds often expand to the same exact core. Reuse a
+        // candidate only for the identical ordered population. Replay every
+        // accepted candidate in order to preserve the confidence tie policy.
+        var evaluated = new Dictionary<string, (List<int> Population, NormalizationLearnerCoreCandidate? Candidate)>(StringComparer.Ordinal);
         foreach (var pair in postings)
         {
             var indexes = pair.Value;
@@ -1225,18 +1220,36 @@ internal static partial class AIrhythmRecommendationEngine
             if (core.Length < 5)
                 continue;
 
+            if (!evaluated.TryGetValue(core, out var cached) || !cached.Population.SequenceEqual(indexes))
+            {
+                cached = (indexes, EvaluateCore(matches, core));
+                evaluated[core] = cached;
+            }
+            if (cached.Candidate is not { } candidate) continue;
+            var compact = CompactIdentity(core);
+            if (compact.Length < 3)
+                continue;
+
+            if (!dedupe.TryGetValue(compact, out var existing)
+                || candidate.Confidence > existing.Confidence
+                || (Math.Abs(candidate.Confidence - existing.Confidence) < 0.0001d && candidate.Occurrences > existing.Occurrences))
+                dedupe[compact] = candidate;
+        }
+
+        static NormalizationLearnerCoreCandidate? EvaluateCore(string[] matches, string core)
+        {
             var contexts = CollectCoreContexts(matches, core);
             if (contexts.Count < 3)
-                continue;
+                return null;
 
             var distinctLeft = contexts.Select(x => x.Left).Distinct(StringComparer.Ordinal).Count();
             var distinctRight = contexts.Select(x => x.Right).Distinct(StringComparer.Ordinal).Count();
             if (distinctLeft < 2 && distinctRight < 2)
-                continue;
+                return null;
 
             var meanCoverage = contexts.Average(x => (double)core.Length / Math.Max(1, x.Title.Length));
             if (meanCoverage < 0.14d || meanCoverage > 0.92d)
-                continue;
+                return null;
 
             var boundaryQuality = contexts.Average(x => LearnerBoundaryQuality(x.Title, x.Index, core.Length));
             var numericVariants = CountLeadingNumericSlotVariants(contexts.Select(x => x.Right).Where(x => x.Length > 0).Distinct(StringComparer.Ordinal));
@@ -1246,19 +1259,10 @@ internal static partial class AIrhythmRecommendationEngine
             var twoSided = distinctLeft >= 2 && distinctRight >= 2 ? 1.0d : 0.55d;
             var confidence = recurrence * 0.28d + contextDiversity * 0.24d + boundaryQuality * 0.24d + coverage * 0.14d + twoSided * 0.10d;
             if (confidence < 0.62d)
-                continue;
+                return null;
 
-            var candidate = new NormalizationLearnerCoreCandidate(core, contexts.Count, distinctLeft, distinctRight,
+            return new NormalizationLearnerCoreCandidate(core, contexts.Count, distinctLeft, distinctRight,
                 numericVariants, meanCoverage, boundaryQuality, confidence, contexts.OrderBy(x => x.Title.Length).First().Title);
-
-            var compact = CompactIdentity(core);
-            if (compact.Length < 3)
-                continue;
-
-            if (!dedupe.TryGetValue(compact, out var existing)
-                || candidate.Confidence > existing.Confidence
-                || (Math.Abs(candidate.Confidence - existing.Confidence) < 0.0001d && candidate.Occurrences > existing.Occurrences))
-                dedupe[compact] = candidate;
         }
 
         var rows = new List<NormalizationLearnerShadowRow>();
@@ -1310,6 +1314,28 @@ internal static partial class AIrhythmRecommendationEngine
         return postings;
     }
 
+    // Only pure title transforms live as long as the source array. Day counts,
+    // promotions, recordings and reservations are always evaluated separately.
+    private sealed class LearnerTitleProjection
+    {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+            string[], LearnerTitleProjection> Generations = new();
+
+        internal readonly (string Title, string Compact, string CurrentWork)[] Rows;
+        private LearnerTitleProjection(IReadOnlyList<string> source)
+        {
+            Rows = source.Select(title => (Title: title, Compact: CompactIdentity(title)))
+                .Where(x => x.Compact.Length > 0)
+                .Select(x => (x.Title, x.Compact, EvidenceSeriesKey(x.Title)))
+                .ToArray();
+        }
+
+        internal static LearnerTitleProjection For(IReadOnlyList<string> source)
+            => source is string[] generation
+                ? Generations.GetValue(generation, static titles => new LearnerTitleProjection(titles))
+                : new LearnerTitleProjection(source);
+    }
+
     private static NormalizationLearnerShadowRow[] AssessNormalizationLearnerRows(
         IReadOnlyList<NormalizationLearnerShadowRow> generatedRows,
         string[] source,
@@ -1318,10 +1344,7 @@ internal static partial class AIrhythmRecommendationEngine
         if (generatedRows.Count == 0)
             return Array.Empty<NormalizationLearnerShadowRow>();
 
-        var compactRows = source
-            .Select(title => (Title: title, Compact: CompactIdentity(title), CurrentWork: EvidenceSeriesKey(title)))
-            .Where(x => x.Compact.Length > 0)
-            .ToArray();
+        var compactRows = LearnerTitleProjection.For(source).Rows;
 
         // 処理条件 — Both kinds use retrieval-only indexes. All candidates still pass the original exact ordinal
         // prefix/substring predicate, preserving the same corpus members.
@@ -1345,28 +1368,29 @@ internal static partial class AIrhythmRecommendationEngine
         var boundaryTokenStats = LearnNormalizationNumericBoundaryTokenStats(compactRows.Select(x => x.Compact));
 
         var preliminary = new List<NormalizationLearnerShadowRow>(generatedRows.Count);
+        var workFamilyCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var numericSlots = new HashSet<string>(StringComparer.Ordinal);
+        var selection = new List<(string Title, string Compact, string CurrentWork)>();
         foreach (var row in generatedRows)
         {
-            (string Title, string Compact, string CurrentWork)[] matches;
+            ReadOnlySpan<(string Title, string Compact, string CurrentWork)> matches;
             if (row.Kind == NormalizationLearnerProposalKind.RecurringCore)
             {
+                selection.Clear();
                 if (row.LearnedWork.Length < 4)
                 {
-                    // 処理条件 — Malformed recurring-core hypotheses use the conservative substring fallback.
-                    matches = compactRows
-                        .Where(x => x.Compact.Contains(row.LearnedWork, StringComparison.Ordinal))
-                        .ToArray();
+                    foreach (var item in compactRows)
+                        if (item.Compact.Contains(row.LearnedWork, StringComparison.Ordinal))
+                            selection.Add(item);
                 }
                 else if (recurringCoreLookup.TryGetValue(
                     NormalizationCoreShingleKey(row.LearnedWork.AsSpan()), out var candidates))
                 {
-                    matches = candidates
-                        .Where(index => compactRows[index].Compact.Contains(row.LearnedWork, StringComparison.Ordinal))
-                        .Select(index => compactRows[index])
-                        .ToArray();
+                    foreach (var index in candidates)
+                        if (compactRows[index].Compact.Contains(row.LearnedWork, StringComparison.Ordinal))
+                            selection.Add(compactRows[index]);
                 }
-                else
-                    matches = Array.Empty<(string Title, string Compact, string CurrentWork)>();
+                matches = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(selection);
             }
             else
             {
@@ -1384,7 +1408,7 @@ internal static partial class AIrhythmRecommendationEngine
                 while (low < compactPrefixIndex.Length
                     && compactPrefixIndex[low].Compact.StartsWith(row.LearnedWork, StringComparison.Ordinal))
                     low++;
-                matches = compactPrefixIndex[start..low];
+                matches = compactPrefixIndex.AsSpan(start, low - start);
             }
             if (matches.Length == 0)
             {
@@ -1394,11 +1418,13 @@ internal static partial class AIrhythmRecommendationEngine
 
             // 作品識別 — The same work-family population drives both role fitness and collision assessment. Count it
             // once instead of grouping/sorting the same rows again.
-            var workFamilyCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            workFamilyCounts.Clear();
             var aligned = 0;
             var exact = 0;
+            var temporalDays = int.MinValue;
             foreach (var match in matches)
             {
+                temporalDays = Math.Max(temporalDays, observationDays.TryGetValue(match.Title, out var observedDays) ? observedDays : 1);
                 if (match.CurrentWork.Length > 0)
                     workFamilyCounts[match.CurrentWork] = workFamilyCounts.TryGetValue(match.CurrentWork, out var count) ? count + 1 : 1;
                 if (LearnerIdentityAlignment(row.LearnedWork, match.CurrentWork) >= 0.60d)
@@ -1412,10 +1438,6 @@ internal static partial class AIrhythmRecommendationEngine
             var singleFamily = 1.0d / Math.Sqrt(Math.Max(1, distinctWorks));
             var sampleWorkLength = Math.Max(1, row.CurrentWorkSample.Length);
             var lengthFit = Math.Min(row.LearnedWork.Length, sampleWorkLength) / (double)Math.Max(row.LearnedWork.Length, sampleWorkLength);
-            var temporalDays = matches
-                .Select(x => observationDays.TryGetValue(x.Title, out var days) ? days : 1)
-                .DefaultIfEmpty(1)
-                .Max();
             var temporal = Math.Min(1.0d, temporalDays / 4.0d);
             var asciiLike = row.LearnedWork.Count(ch => ch <= 0x7f && (char.IsLetterOrDigit(ch) || ch is '_' or '-'));
             var fragmentPenalty = row.LearnedWork.Length <= 6 && asciiLike >= Math.Ceiling(row.LearnedWork.Length * 0.75d) ? 0.35d : 0.0d;
@@ -1442,7 +1464,7 @@ internal static partial class AIrhythmRecommendationEngine
             // hypothesis and family.
             var nonEmptySuffixCount = 0;
             var numericSuffixCount = 0;
-            var numericSlots = new HashSet<string>(StringComparer.Ordinal);
+            numericSlots.Clear();
             foreach (var match in matches)
             {
                 var index = row.Kind == NormalizationLearnerProposalKind.RecurringCore
@@ -1460,7 +1482,7 @@ internal static partial class AIrhythmRecommendationEngine
                 var digits = 0;
                 while (digits < suffix.Length && char.IsDigit(suffix[digits]))
                     digits++;
-                if (digits > 0)
+                if (digits > 0 && numericSlots.Count < 4)
                     numericSlots.Add(suffix[..digits].ToString());
             }
             var numericBoundaryResidueRate = nonEmptySuffixCount == 0 ? 0.0d
@@ -1630,7 +1652,10 @@ internal static partial class AIrhythmRecommendationEngine
 
     private static Dictionary<string, NormalizationBoundaryTokenStats> LearnNormalizationNumericBoundaryTokenStats(IEnumerable<string> compactTitles)
     {
-        var total = new Dictionary<string, int>(StringComparer.Ordinal);
+        // Preserve ordinal UTF-16 identity, including NUL and unpaired surrogates.
+        // The high bit distinguishes a pair beginning with NUL from a single unit.
+        static long Token(char first, char second) => (1L << 32) | ((long)first << 16) | second;
+        var total = new Dictionary<long, int>();
         var beforeNumeric = new Dictionary<string, int>(StringComparer.Ordinal);
         var boundaryTitles = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
         var boundaryLeftFamilies = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
@@ -1642,16 +1667,20 @@ internal static partial class AIrhythmRecommendationEngine
             var text = titles[titleIndex];
             for (var i = 0; i < text.Length; i++)
             {
-                for (var n = 1; n <= 2 && i + n <= text.Length; n++)
+                long unit = text[i];
+                total[unit] = total.GetValueOrDefault(unit) + 1;
+                if (i + 1 < text.Length)
                 {
-                    var token = text.Substring(i, n);
-                    total[token] = total.TryGetValue(token, out var seen) ? seen + 1 : 1;
+                    var pairKey = Token(text[i], text[i + 1]);
+                    total[pairKey] = total.GetValueOrDefault(pairKey) + 1;
                 }
 
                 if (!char.IsDigit(text[i]) || (i > 0 && char.IsDigit(text[i - 1])))
                     continue;
 
-                var numericSlot = LeadingDigitRun(text[i..]);
+                int end = i + 1;
+                while (end < text.Length && char.IsDigit(text[end])) end++;
+                var numericSlot = text[i..end];
                 for (var n = 1; n <= 2 && i - n >= 0; n++)
                 {
                     var token = text.Substring(i - n, n);
@@ -1682,7 +1711,8 @@ internal static partial class AIrhythmRecommendationEngine
         var stats = new Dictionary<string, NormalizationBoundaryTokenStats>(StringComparer.Ordinal);
         foreach (var pair in beforeNumeric)
         {
-            if (!total.TryGetValue(pair.Key, out var totalCount) || totalCount <= 0)
+            long tokenKey = pair.Key.Length == 1 ? pair.Key[0] : Token(pair.Key[0], pair.Key[1]);
+            if (!total.TryGetValue(tokenKey, out var totalCount) || totalCount <= 0)
                 continue;
 
             var distinctTitles = boundaryTitles.TryGetValue(pair.Key, out var titleSet) ? titleSet.Count : 0;
@@ -1704,16 +1734,6 @@ internal static partial class AIrhythmRecommendationEngine
                 stats[pair.Key] = new NormalizationBoundaryTokenStats(score, distinctTitles, distinctLeftFamilies, distinctNumericSlots);
         }
         return stats;
-    }
-
-    private static string LeadingDigitRun(string value)
-    {
-        if (string.IsNullOrEmpty(value) || !char.IsDigit(value[0]))
-            return string.Empty;
-        var length = 1;
-        while (length < value.Length && char.IsDigit(value[length]))
-            length++;
-        return value[..length];
     }
 
     private static NormalizationLearnerShadowRow[] ApplyNormalizationLearnerExternalStructuralSupport(
@@ -1997,8 +2017,8 @@ internal static partial class AIrhythmRecommendationEngine
         // This is the same boundary used by the production Work authority.
         var normalized = AiredTitleEvidenceText(value).Normalize(NormalizationForm.FormKC);
         normalized = StripNonIdentityBroadcastAnnotations(normalized);
-        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
-        normalized = Regex.Replace(normalized, @"\s*[（(]\s*(?:月|火|水|木|金|土|日)\s*[）)]\s*$", " ").Trim();
+        normalized = FixedRegex.Replace(normalized, @"\s+", " ").Trim();
+        normalized = FixedRegex.Replace(normalized, @"\s*[（(]\s*(?:月|火|水|木|金|土|日)\s*[）)]\s*$", " ").Trim();
         return normalized;
     }
 

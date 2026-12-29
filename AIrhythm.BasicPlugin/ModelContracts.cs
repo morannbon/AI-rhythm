@@ -220,7 +220,7 @@ internal sealed record AIrhythmRuntimeSnapshot(
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
     , AIrhythmRuntimeDiagnostics Diagnostics
 #endif
-    , IReadOnlyList<TvAirRecordingHistoryDto>? RecoveryCleanHistory = null,
+    , AIrhythmRecommendationEngine.RecoveryProjection? RecoveryPlan = null,
     long ReservationEvidenceGeneration = -1);
 internal sealed record AIrhythmSaveResult(bool Success, string Message, bool Changed = true);
 internal sealed record AIrhythmBackupEnvelope(
@@ -280,9 +280,9 @@ internal sealed record AIrhythmUserModelObservation(
     double TermsEvidenceWeight = 1.0d,
     double ServiceEvidenceWeight = 1.0d,
     double HourEvidenceWeight = 1.0d,
-    bool ReconcileGenreEvidence = false,
     string EvidenceCohortKey = "")
 {
+    internal string? RecordedTitleProof { get; init; }
     internal bool HasBaseLearningAxis => LearnWork || LearnGenre || LearnTerms || LearnService || LearnHour;
 }
 
@@ -464,7 +464,11 @@ internal sealed record AIrhythmRecommendation(
     double ExternalEvidenceAdjustmentValue = 0.0,
     double LearnedUserAffinity = 0.0,
     double LearnedUserModelAdjustment = 0.0,
-    double LearnedUserModelMaturity = 0.0);
+    double LearnedUserModelMaturity = 0.0)
+{
+    // Continuous position in the same population used for display.
+    internal double PopulationFit { get; init; } = 0.5d;
+}
 #if AIRHYTHM_DEVELOPER_DIAGNOSTICS
 internal readonly record struct AIrhythmRawCoordinateShadowMetrics(
     double WeakValue,

@@ -7,8 +7,24 @@ internal static partial class AIrhythmRecommendationEngine
 
 
 
+    // Presentation markers are not part of the story. Retain explicit ranges,
+    // season numbers and actual episode names in both display and recovery paths.
+    private static readonly Regex MarathonEnvelope = new(
+        @"(?:【|\[|〈|＜|<|《)\s*(?:全\s*\d+\s*話\s*)?(?:一挙(?:放送|配信)?|連続放送|集中放送)\s*(?:】|\]|〉|＞|>|》)|(?:^|(?<=\s))(?:全\s*\d+\s*話\s*)?(?:一挙放送|連続放送|集中放送)(?=\s|$|[「『#第])",
+        RegexOptions.CultureInvariant);
+
+    internal static string NormalizeBroadcastEnvelope(string title)
+    {
+        if (!title.Contains("一挙") && !title.Contains("連続放送") && !title.Contains("集中放送")) return title;
+        var text = title.Normalize(NormalizationForm.FormKC);
+        var clean = MarathonEnvelope.Replace(text, " ").Trim();
+        return clean.Length == 0 ? title : clean;
+    }
+
     internal static string StripNonIdentityBroadcastAnnotations(string value)
     {
+        value = NormalizeBroadcastEnvelope(value);
+        if (value.Contains('初')) value = PremiereAnnotation.Replace(value, " ");
         // 文字列解析 — The pattern below can only match ASCII '['. Most titles carry no such broadcast tag, so bypass
         // Regex entirely when a match is impossible. This is an allocation-only fast path.
         if (value.IndexOf('[') < 0)
@@ -17,7 +33,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — 括弧内を一律に捨てない。Season2、作品番号、固有副題など作品識別に必要な情報まで 消してしまうため、放送属性として意味が確定している短いタグだけを除去する。 ARIB decode /
         // EPG presentation attributes are not work identity. Retain this list explicit and conservative: only
         // tags whose meaning is known as broadcast/presentation/classification metadata are removed here.
-        return Regex.Replace(
+        return FixedRegex.Replace(
             value,
             @"\[\s*(?:字|解|デ|双|多|二|S|SS|B|N|天|交|映|新|終|再|初|生|録|HV|SD|無|料|前|後|手|吹|字幕|PG12|R15\+)\s*\]",
             " ",
@@ -39,7 +55,7 @@ internal static partial class AIrhythmRecommendationEngine
 
         // 作品識別 — e.g. "1分PR『...』 次回放送". The variable duration is programme metadata, not a Work. The quoted
         // title may be followed by scheduling text.
-        var leading = Regex.Match(normalized,
+        var leading = FixedRegex.Match(normalized,
             @"^(?:(?:[0-9一二三四五六七八九十]+)\s*分\s*)?PR\s*[「『](?<work>[^」』]{2,120})[」』]",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (leading.Success)
@@ -50,7 +66,7 @@ internal static partial class AIrhythmRecommendationEngine
 
         // 作品識別 — e.g. "【ドラマ】夜ドラ『...』PR (第2週)". A quoted Work and a terminal standalone PR marker are required;
         // the week tag is scheduling metadata, never a numbered episode or a separate Work.
-        var trailing = Regex.Match(normalized,
+        var trailing = FixedRegex.Match(normalized,
             @"^(?<prefix>[^「『]{0,100})[「『](?<work>[^」』]{2,120})[」』]\s*PR(?:\s*\(\s*第\s*[0-9]+\s*週\s*\))?\s*$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (!trailing.Success)
@@ -60,7 +76,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — A broadcaster slot/content-type wrapper may be discarded, but a title prefix of unknown role
         // may be the real Work with a quoted subtitle. Retain that prefix instead of rewriting a Work to its
         // subtitle.
-        var bracketSlot = Regex.Match(prefix, @"^【[^【】]{2,}】");
+        var bracketSlot = FixedRegex.Match(prefix, @"^【[^【】]{2,}】");
         var prefixIsContainer = prefix.Length == 0
             || bracketSlot.Success
             || LooksLikeBroadcastContainerLabel(prefix)
@@ -159,7 +175,7 @@ internal static partial class AIrhythmRecommendationEngine
 
     private static bool MustPreserveCompleteWorkIdentity(string? title, bool explicitFilm, string? recordedGenre = null)
     {
-        if (explicitFilm || NormalizeGenre(recordedGenre) == "映画")
+        if (explicitFilm || IsFilmGenre(recordedGenre))
             return true;
         if (string.IsNullOrWhiteSpace(title) || !MayContainStandaloneWorkEdition(title))
             return false;
@@ -216,7 +232,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — Explicit event numbers retain their distinct Work/episode structure.
         if (normalized.IndexOf('第') >= 0 && normalized.IndexOf('戦') >= 0
             && normalized.Any(ch => ch is >= '0' and <= '9' or >= '０' and <= '９')
-            && Regex.IsMatch(normalized, @"第\s*[0-9０-９]{1,3}\s*戦"))
+            && FixedRegex.IsMatch(normalized, @"第\s*[0-9０-９]{1,3}\s*戦"))
             return false;
 
         // 作品識別 — Any bracket/quote/container/episode/route marker can activate an established structural branch
@@ -312,6 +328,110 @@ internal static partial class AIrhythmRecommendationEngine
         return true;
     }
 
+    // Preserve internal orthography before punctuation folding. A spelling is
+    // evidence of a distinct edition, never evidence of an ordinal season.
+    private sealed record EditionHead(string Key, string Work, string Display);
+    private static readonly Regex SpecialWork = new(
+        @"^(?<head>[\p{L}\p{Nd}・ー]{2,})(?:\s*(?:[#♯]\s*\d|第\s*\d+\s*(?:話|章))|$)",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex SpecialSlot = new(
+        @"^(?:(?:特別|スペシャル|SP)(?:テレビ)?ドラマ|ドラマ(?:スペシャル|特別編|SP))$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private static bool TrySeparateWorkContainer(string text, out string label, out string body)
+    {
+        label = string.Empty;
+        body = text;
+        var dot = text.IndexOf('・');
+        var space = text.IndexOf(' ');
+        var first = dot < 0 ? space : space < 0 ? dot : Math.Min(space, dot);
+        if (first < 2 || first > 28 || first >= text.Length - 2) return false;
+        var prefix = text[..first].Trim();
+        if (!LooksLikeBroadcastContainerLabel(prefix) && !SpecialSlot.IsMatch(prefix)) return false;
+        var tail = text[(first + 1)..].Trim();
+        if (tail.Count(char.IsLetterOrDigit) < 2) return false;
+        label = prefix;
+        body = tail;
+        return true;
+    }
+
+    private static bool MayBeSpecial(string text)
+        => text.Contains("ドラマ", StringComparison.Ordinal)
+            && (text.Contains("スペシャル", StringComparison.Ordinal)
+                || text.Contains("特別", StringComparison.Ordinal)
+                || text.Contains("SP", StringComparison.OrdinalIgnoreCase));
+
+    private static readonly Regex EditionGrammar = new(
+        @"^(?<head>[ァ-ヺー]+(?:・[ァ-ヺー]+)*)(?:\s*(?:[#♯]\s*\d|第\s*\d+\s*(?:話|章)|(?:episode|ep\.?)\s*\d|\(\s*\d+\s*\))|$)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly AIrhythmTitleTransformCache<string, EditionHead?> EditionHeads = new();
+
+    private static EditionHead? IdentifyEdition(string? title)
+    {
+        if (title is null || (title.IndexOf('・') < 0 && title.IndexOf('･') < 0 && !MayBeSpecial(title))) return null;
+        var result = ReadEditionHead(title);
+        return result is not null && (result.Work.Contains('・') || result.Work != result.Key) ? result : null;
+    }
+
+    private static EditionHead? ReadEditionHead(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return null;
+        if (title.IndexOf('・') < 0 && title.IndexOf('･') < 0 && !MayBeSpecial(title)
+            && title.AsSpan().TrimStart()[0] is not (>= 'ァ' and <= 'ヺ' or >= 'ｦ' and <= 'ﾟ' or '[' or '［'))
+            return null;
+        return EditionHeads.GetOrAdd(title, title.Length, static raw =>
+        {
+            var text = StripNonIdentityBroadcastAnnotations(raw.Normalize(NormalizationForm.FormKC)).Trim();
+            TrySeparateWorkContainer(text, out var slot, out var body);
+            var special = slot.Length != 0 && SpecialSlot.IsMatch(slot);
+            var match = (special ? SpecialWork : EditionGrammar).Match(body);
+            if (!match.Success) return null;
+            var head = match.Groups["head"].Value;
+            if (special ? head.Count(char.IsLetterOrDigit) < 2 : !IsEditionKey(head)) return null;
+            if (!special) return new EditionHead(head, head, head);
+            var display = text.EndsWith(head, StringComparison.Ordinal) && !raw.Contains('［')
+                ? StripNonIdentityBroadcastAnnotations(raw).Trim() : slot + " " + head;
+            return new EditionHead(slot + " " + head, head, display);
+        });
+    }
+
+    private static bool ProtectedEditionKey(string key)
+        => (key.Contains('・') || key.Contains(' ')) && IsEditionKey(key);
+
+    internal static bool IsEditionKey(string? key)
+    {
+        if (key is null || key.Length < 5) return false;
+        var separator = key.IndexOf(' ');
+        if (separator > 0 && SpecialSlot.IsMatch(key[..separator])) return separator + 2 < key.Length;
+        var letters = 0;
+        foreach (var c in key)
+        {
+            if (c == '・') continue;
+            if ((c < 'ァ' || c > 'ヺ') && c != 'ー') return false;
+            letters++;
+        }
+        return letters >= 5;
+    }
+
+    // Only an existing receipt with matching booking and service reaches this gate.
+    internal static bool IsEditionCorrection(string? original, string? current)
+    {
+        if (!IsEditionKey(current) || string.IsNullOrEmpty(original)) return false;
+        if (current is null) return false;
+        var separator = current.IndexOf(' ');
+        if (separator > 0)
+        {
+            var work = current[(separator + 1)..];
+            return original == CompactIdentity(work) || original == work;
+        }
+        var family = CompactIdentity(current);
+        return (family != current && original == family)
+            || original == family + "第1期" || original == family + "第2期";
+    }
+
+    internal static string EpisodeStem(string stem)
+        => IdentifyEdition(stem)?.Key ?? CompactIdentity(stem);
+
     private static string EvidenceSeriesKey(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -323,30 +443,70 @@ internal static partial class AIrhythmRecommendationEngine
         return SharedEvidenceSeriesKeys.GetOrAdd(value, value.Length, static text => ComputeEvidenceSeriesKey(text));
     }
 
+    // Both ordinals must agree. Never infer an episode from a loose title number.
+    private static readonly Regex RepeatedOrdinal = new(
+        @"(?<=\s)(?<n>[1-9][0-9]{0,3})\.\s*[A-Za-z]{2,16}[-‐‑–]\s*\k<n>(?=\s*(?:\[[^\]]{1,4}\]\s*)*$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    internal static string NormalizeRepeatedOrdinal(string text)
+        => text.Contains('.') && text.IndexOfAny(['-', '‐', '‑', '–']) >= 0
+            ? RepeatedOrdinal.Replace(text, m => "第" + m.Groups["n"].Value + "話")
+            : text;
+
+    private static bool NeedsStructuralReview(string text)
+        => text.Contains("最終戦") || text.Contains("開幕戦") || text.Contains("最終話")
+            || text.Contains("劇場版") || (text.Contains('第') && text.Contains('回'))
+            || text.Contains("フリー") || text.Contains("ショート") || text.Contains("エキシビション")
+            || ((text.Contains('.') || text.Contains('．')) && text.Any(char.IsDigit));
+
+    private static bool IsNumberedCompetition(string normalized)
+        => normalized.Contains('第') && FixedRegex.IsMatch(normalized,
+            @"^(?:女子|男子|男女混合|男女)\s*第\s*[0-9]{1,3}\s*回\s*[^【】]{2,}(?:大会|駅伝|選手権|マラソン)$");
+
+    // Only use this proof for the very same booking and service. The original
+    // key must be present in the recorded title and agree with its parsed roles.
+    internal static bool CanRestoreRecordedWork(string? raw, string previous, string target)
+    {
+        if (string.IsNullOrEmpty(raw)) return false;
+        if (ExtractTitleSpans(raw).Parts.Contains(target) && EvidenceSeriesKey(raw) == previous) return true;
+        if (HasRecordedBoundary(raw))
+        {
+            var sample = ReadBoundarySample(raw);
+            if (sample.Heads.Contains(previous)
+                && (sample.Work == target || sample.Heads.Contains(target))) return true;
+        }
+        if (!NeedsStructuralReview(raw) || target != EvidenceSeriesKey(raw))
+            return false;
+        var parts = ParseCanonicalTitleParts(raw);
+        var source = CompactIdentity(StripNonIdentityBroadcastAnnotations(raw.Normalize(NormalizationForm.FormKC)));
+        if (target.Length < 4 || !source.Contains(previous, StringComparison.Ordinal)) return false;
+        if (parts.ContentType == "film" || IsNumberedCompetition(parts.Work))
+            return previous.Length >= 2 && target.StartsWith(previous, StringComparison.Ordinal);
+        return (parts.Episode.Length > 0 || parts.Stage.Length > 0 || parts.Event.Length > 0)
+            && previous.Length > target.Length && previous.StartsWith(target, StringComparison.Ordinal);
+    }
+
+    private static readonly Regex CompetitionSegment = new(
+        @"^(?<work>.+(?:19|20)[0-9]{2})\s+(?<stage>(?:男子|女子|男女|ペア)(?:フリー|ショート(?:プログラム)?)|エキシビション)$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private static string ComputeEvidenceSeriesKey(string value)
     {
-        string computed;
-        if (TrySimpleEvidenceSeriesKeyFastPath(value, out var simpleKey))
-            computed = simpleKey;
+        value = NormalizeBroadcastEnvelope(value);
+        if (IdentifyEdition(value) is { } season) return season.Key;
+        CanonicalTitleParts parts;
+        if (NeedsStructuralReview(value))
+            parts = ParseCanonicalTitleParts(value);
         else
         {
-            var inert = TryStructurallyInertEvidenceSeriesKeyFastPath(value, out var inertKey, out var normalizedForFallback);
-            if (inert)
-                computed = inertKey;
-            else
-            {
-                // 作品識別 — The structural fast path has already performed FormKC and normalized whitespace. Reuse that
-                // exact text; the canonical parser still owns every annotation, attribute and work-boundary decision.
-                var parts = ParseCanonicalTitleParts(normalizedForFallback, alreadyNormalized: true);
-                // 作品識別 — Derived broadcast items retain the same underlying Work, but must not collapse into the actual
-                // programme when facts/recommendations are keyed. This preserves the historical suffix representation
-                // without teaching a programme-specific alias or silently merging a promotion with an episode.
-                computed = CompactIdentity(parts.Work);
-                if (parts.BroadcastAttribute.StartsWith("derived:", StringComparison.Ordinal))
-                    computed += parts.BroadcastAttribute["derived:".Length..];
-            }
+            if (TrySimpleEvidenceSeriesKeyFastPath(value, out var simpleKey)) return simpleKey;
+            if (TryStructurallyInertEvidenceSeriesKeyFastPath(value, out var inertKey, out var normalizedForFallback))
+                return inertKey;
+            parts = ParseCanonicalTitleParts(normalizedForFallback, alreadyNormalized: true);
         }
-
+        var computed = CompactIdentity(parts.Work);
+        if (parts.BroadcastAttribute.StartsWith("derived:", StringComparison.Ordinal))
+            computed += parts.BroadcastAttribute["derived:".Length..];
         return computed;
     }
 
@@ -380,7 +540,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — 独立した編成枠の接尾語、または「連続ドラマ＋一文字の枠識別子」という
         // 文法だけを識別する。作品固有名や放送局名は登録しない。
         return BroadcastContainerSuffixes.Any(suffix => normalized.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-            || Regex.IsMatch(normalized,
+            || FixedRegex.IsMatch(normalized,
                 @"^(?:連続|朝|夜)(?:テレビ|TV)?ドラマ[A-Z]$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
@@ -393,14 +553,13 @@ internal static partial class AIrhythmRecommendationEngine
         if (string.IsNullOrWhiteSpace(container) || remainder.Count(char.IsLetterOrDigit) < 3)
             return false;
         var label = container.Normalize(NormalizationForm.FormKC).Trim();
-        return Regex.IsMatch(label,
+        return FixedRegex.IsMatch(label,
             @"^(?:(?:連続|朝|夜)(?:テレビ|TV)?(?:小説|ドラマ)|(?:テレビ|TV)(?:小説|ドラマ))$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
             || LooksLikeBroadcastContainerLabel(label);
     }
 
     private readonly record struct CanonicalTitleStructureSignals(
-        bool MayHaveExplicitBroadcastBracket,
         bool MayHaveLiveBroadcast,
         bool MayHaveTerminalStage,
         bool MayHaveLifecycleAttribute);
@@ -410,10 +569,6 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — This pass is the single cheap structural gate for regex branches whose markers cannot be
         // introduced by later parsing. It never decides Work Identity itself; it only proves when an expensive
         // regex branch is impossible for this title.
-        var mayHaveExplicitBroadcastBracket = normalized.IndexOf('【') >= 0
-            && (normalized.Contains("初放送", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("初登場", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("初公開", StringComparison.OrdinalIgnoreCase));
         var mayHaveLiveBroadcast = normalized.Contains("生中継", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("生放送", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("中継", StringComparison.OrdinalIgnoreCase);
@@ -430,7 +585,6 @@ internal static partial class AIrhythmRecommendationEngine
             || normalized.Contains("リピート", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("一挙放送", StringComparison.OrdinalIgnoreCase);
         return new(
-            mayHaveExplicitBroadcastBracket,
             mayHaveLiveBroadcast,
             mayHaveTerminalStage,
             mayHaveLifecycleAttribute);
@@ -459,14 +613,14 @@ internal static partial class AIrhythmRecommendationEngine
             if (ch == ' ')
             {
                 if (previousAsciiSpace)
-                    return Regex.Replace(value, @"\s+", " ").Trim();
+                    return FixedRegex.Replace(value, @"\s+", " ").Trim();
                 previousAsciiSpace = true;
                 continue;
             }
 
             previousAsciiSpace = false;
             if (char.IsWhiteSpace(ch))
-                return Regex.Replace(value, @"\s+", " ").Trim();
+                return FixedRegex.Replace(value, @"\s+", " ").Trim();
         }
 
         return first == 0 && last == value.Length - 1
@@ -575,7 +729,7 @@ internal static partial class AIrhythmRecommendationEngine
         var suffix = value[(close + 1)..].Trim();
         // An explicitly numbered airing after the bracket belongs to Episode, not Subtitle.
         // Carry it forward to the same canonical episode parser instead of creating a competing path.
-        var numberedTail = Regex.IsMatch(suffix,
+        var numberedTail = FixedRegex.IsMatch(suffix,
             @"^(?:[#＃♯]\s*[0-9]{1,3}|第\s*[0-9]{1,3}\s*話)$");
         var hasEpisodeBoundary = firstBody.IndexOf('▼') >= 0
             || suffix.Equals("ほか", StringComparison.Ordinal) || numberedTail;
@@ -658,13 +812,18 @@ internal static partial class AIrhythmRecommendationEngine
     private static readonly Regex CanonicalTitleRegex04 = new(@"^(?<type>[^「『]{1,12})[「『](?<work>[^」』]{2,120})[」』](?<tail>.*)$", RegexOptions.Compiled);
     private static readonly Regex CanonicalTitleRegex05 = new(@"(?:[!！?？]|＆|&|\bVS\b|参戦|大暴れ|密着|特集|クイズ|ランキング|スペシャル|\bSP\b|初公開|徹底|衝撃|爆笑|今夜|今週|ゲスト|ロケ|挑戦|対決)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex06 = new(@"(?:第\s*[0-9０-９]+|[#＃♯]\s*[0-9０-９]+)$", RegexOptions.Compiled);
-    private static readonly Regex CanonicalTitleRegex07 = new(@"(?<attr>【\s*(?:TV|テレビ|地上波|BS|CS)?\s*(?:初放送|初登場|初公開)\s*】)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    // Only paired, complete metadata labels qualify. Keep the original title's glyphs.
+    private const string PremiereBody = @"\s*(?:TV|ＴＶ|テレビ|地上波|BS|ＢＳ|CS|ＣＳ)?\s*(?:初放送|初登場|初公開)\s*";
+    private const string PremierePattern = @"(?:【" + PremiereBody + @"】|◆" + PremiereBody
+        + @"◆|\[" + PremiereBody + @"\]|［" + PremiereBody + @"］)";
+    private static readonly Regex PremiereAnnotation = new(PremierePattern,
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex CanonicalTitleRegex08 = new(@"(?:旅|紀行|路線バス|鉄道|街道|散歩|ドライブ|ツアー)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex09 = new(@"^(?<location>[^ ~～〜→]{2,24}(?:~|～|〜|→)[^ ~～〜→]{2,24})\s+(?<work>.+)$", RegexOptions.Compiled);
     private static readonly Regex CanonicalTitleRegex10 = new(@"\s*(?<attr>(?:生中継|生放送|中継)(?:\s*[（(]仮[）)])?)\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex11 = new(@"(?<prefix>.+?)(?<stage>準々決勝|準決勝|決勝|予選|決定戦|3位決定戦|３位決定戦)\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex12 = new(@"(?:選手権|大会|カップ|リーグ|オープン|グランプリ|杯|シリーズ)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex CanonicalTitleRegex13 = new(@"^(?<work>.+?[\p{L}\p{N}])\s+第\s*(?<number>[0-9０-９]{1,3})\s*戦(?<tail>.*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex CanonicalTitleRegex13 = new(@"^(?<work>.+?[\p{L}\p{N}])\s+(?<round>第\s*(?<number>[0-9０-９]{1,3})\s*戦|(?:開幕|最終)戦(?=\s|$))(?<tail>.*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex14 = new(@"(?:^|[\s:：・/／（(【\[「『])(?<stage>フリー走行\s*[0-9０-９]+|FP\s*[0-9０-９]+|予選|決勝|スプリント(?:予選|シュートアウト)?|準々決勝|準決勝)(?=$|[\s:：・/／）)】\]」』])", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex15 = new(@"(?:第\s*[0-9０-９]+\s*(?:話|回)|[#＃♯]\s*[0-9０-９]+|(?:episode|ep\.?)\s*[0-9０-９]+|[0-9０-９]+\s*話)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CanonicalTitleRegex16 = new(@"(?:【[^【】]{2,}】|\[[^\[\]]{2,}\])\s*$", RegexOptions.Compiled);
@@ -913,7 +1072,7 @@ internal static partial class AIrhythmRecommendationEngine
             if (tail.Length < 16 || !ContainsIndependentSentenceShape(tail)
                 || tail.IndexOfAny(InlineEditorialSentenceMarks) < 0
                 || tail.IndexOfAny(['「', '」', '『', '』']) >= 0
-                || Regex.IsMatch(tail, @"^(?:第\s*[0-9]+\s*(?:話|回|期|部)|(?:episode|ep\.?|season|series)\s*[0-9]+)",
+                || FixedRegex.IsMatch(tail, @"^(?:第\s*[0-9]+\s*(?:話|回|期|部)|(?:episode|ep\.?|season|series)\s*[0-9]+)",
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                 continue;
             var head = source[..match.Index].Trim();
@@ -1057,8 +1216,13 @@ internal static partial class AIrhythmRecommendationEngine
         return quoteDepth == 0;
     }
 
+    private static bool IsHeadlineDivider(string text, int at)
+        => (text[at] is '▼' or '▽') && IsOutsideQuotedWork(text, at);
+
     private static string AiredTitleEvidenceText(string? title)
         => AiredTitleEvidenceTextCore(title, null);
+
+    private static readonly AIrhythmTitleTransformCache<(string Title, string Culture), string> UnlearnedAiredTitles = new();
 
     private static string AiredTitleEvidenceTextCore(
         string? title, QuotedDescriptionRoleEvidence? learned)
@@ -1066,6 +1230,14 @@ internal static partial class AIrhythmRecommendationEngine
         var raw = title ?? string.Empty;
         if (!MayHaveAiredSupplementaryDetail(raw))
             return raw;
+        if (learned is not { SupportsUnpunctuatedDescription: true })
+            return UnlearnedAiredTitles.GetOrAdd((raw, CultureInfo.CurrentCulture.Name), raw.Length,
+                static input => SplitEvidenceTitle(input.Title, null));
+        return SplitEvidenceTitle(raw, learned);
+    }
+
+    private static string SplitEvidenceTitle(string raw, QuotedDescriptionRoleEvidence? learned)
+    {
         var normalized = raw.Normalize(NormalizationForm.FormKC);
         return TrySplitAiredTitleAndDetailCore(normalized, learned, out var airedTitle, out _)
             ? airedTitle : raw;
@@ -1103,7 +1275,7 @@ internal static partial class AIrhythmRecommendationEngine
         var dividerWidth = 0;
         for (var i = 0; i < normalized.Length; i++)
         {
-            if (normalized[i] is not ('▼' or '▽') || !IsOutsideQuotedWork(normalized, i))
+            if (!IsHeadlineDivider(normalized, i))
                 continue;
             divider = i;
             dividerWidth = 1;
@@ -1206,7 +1378,7 @@ internal static partial class AIrhythmRecommendationEngine
     {
         if (normalized.IndexOfAny(['「', '」', '『', '』']) >= 0)
             return false;
-        return Regex.IsMatch(normalized,
+        return FixedRegex.IsMatch(normalized,
             @"^(?:BS|CS)\s*[0-9]{1,3}\s*[\p{L}\p{N}・ー\s]{0,40}(?:NAVI|ナビ|番組案内|番組ガイド)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     }
@@ -1216,7 +1388,7 @@ internal static partial class AIrhythmRecommendationEngine
 
     private static CanonicalTitleParts ParseCanonicalTitleParts(string? value, bool alreadyNormalized = false)
     {
-        var text = value ?? string.Empty;
+        var text = NormalizeBroadcastEnvelope(value ?? string.Empty);
         return CanonicalTitlePartsCache.GetOrAdd((text, alreadyNormalized), text.Length,
             static key => ParseCanonicalTitlePartsCore(key.Text, key.AlreadyNormalized));
     }
@@ -1235,6 +1407,9 @@ internal static partial class AIrhythmRecommendationEngine
             normalized, out var inlineAiredTitle, out var inlineDescription);
         if (hasInlineDescription)
             normalized = inlineAiredTitle;
+        var premiere = normalized.Contains('初')
+            ? string.Join("/", PremiereAnnotation.Matches(normalized).Cast<Match>().Select(x => x.Value).Distinct())
+            : string.Empty;
         normalized = StripNonIdentityBroadcastAnnotations(normalized);
         if (!alreadyNormalized || !ReferenceEquals(normalized, value))
             normalized = NormalizeCanonicalWhitespace(normalized);
@@ -1273,6 +1448,33 @@ internal static partial class AIrhythmRecommendationEngine
         var stage = string.Empty;
         var location = string.Empty;
         var broadcastAttribute = string.Empty;
+        // Preserve meaningful text before generic quote and ordinal splitting.
+        if (normalized.StartsWith("劇場版", StringComparison.Ordinal))
+        {
+            var film = FixedRegex.Match(normalized, @"^劇場版\s*(?:『(?<name>[^』]+)』|「(?<name>[^」]+)」)$");
+            if (film.Success)
+                return new("", "film", "", "劇場版 " + film.Groups["name"].Value, "", "", "", subtitle, "", "", "", "", hostAttribute);
+        }
+        if (IsNumberedCompetition(normalized))
+            return new("", "", "", normalized, "", "", "", subtitle, "", "", "", "", hostAttribute);
+
+        normalized = NormalizeRepeatedOrdinal(normalized);
+        if (normalized.Contains("最終話"))
+        {
+            var finale = FixedRegex.Match(normalized, @"^(?<title>.+?[」』])\s*最終話\s*(?:【(?<detail>[^】]*)】)?$");
+            if (finale.Success)
+            {
+                var root = ParseCanonicalTitleParts(finale.Groups["title"].Value);
+                return root with { Episode = "最終話", Subtitle = finale.Groups["detail"].Value + subtitle };
+            }
+        }
+        if (NeedsStructuralReview(normalized) && normalized.Any(char.IsDigit) && CanonicalTitleRegex12.IsMatch(normalized))
+        {
+            var segment = CompetitionSegment.Match(normalized);
+            if (segment.Success)
+                return new("", "", "", segment.Groups["work"].Value, "", "", "", subtitle,
+                    "", segment.Groups["stage"].Value, "", "", hostAttribute);
+        }
         var workRoot = normalized;
 
         // 作品識別 — Programme brackets describe individual segments, even when ▼ appears inside
@@ -1299,7 +1501,7 @@ internal static partial class AIrhythmRecommendationEngine
             && TrySplitTrailingBracketSubtitle(workRoot, requirePrefix: true,
                 out var bracketPrefix, out var bracketTopic)
             && bracketPrefix.Count(char.IsLetterOrDigit) >= 2
-            && !CanonicalTitleRegex07.IsMatch(bracketTopic))
+            && !PremiereAnnotation.IsMatch(bracketTopic))
         {
             workRoot = bracketPrefix;
             subtitle = subtitle.Length == 0 ? bracketTopic : $"{subtitle} {bracketTopic}";
@@ -1357,7 +1559,7 @@ internal static partial class AIrhythmRecommendationEngine
                 // particular, a quoted name followed by an edition/broadcast announcement cannot safely be collapsed to
                 // the prefix. Retain the complete identity pending corroboration instead of inventing an alias or losing
                 // the quoted Work. Ordinary episode subtitles retain the established prefix handling.
-                var editionOnlyTail = Regex.IsMatch(tail,
+                var editionOnlyTail = FixedRegex.IsMatch(tail,
                     @"^(?:スペシャル|特別編|完全版|ディレクターズカット)(?:\s|$)",
                     RegexOptions.IgnoreCase);
                 if (editionOnlyTail)
@@ -1365,7 +1567,7 @@ internal static partial class AIrhythmRecommendationEngine
                     workRoot = originalQuotedTitle;
                 }
                 else if (HasWorkBeforeExplicitEpisodeMarker(quotedPrefix)
-                    || Regex.IsMatch(quotedPrefix, @"\s+第\s*[0-9]{1,3}\s*夜$")
+                    || FixedRegex.IsMatch(quotedPrefix, @"\s+第\s*[0-9]{1,3}\s*夜$")
                     || (tail.Length == 0 && quotedPrefix.Count(char.IsLetterOrDigit) >= 3
                         && quotedPrefix.IndexOf('、') < 0))
                 {
@@ -1387,31 +1589,10 @@ internal static partial class AIrhythmRecommendationEngine
         else
         {
             // 作品識別 — 2) 「放送枠・作品名」または「放送枠 作品名」。 前置き側が一般的な放送枠語尾を持つ時だけ分離し、曖昧な作品名は触らない。
-            var middleDot = workRoot.IndexOf('・');
-            if (middleDot >= 2 && middleDot <= 28 && middleDot < workRoot.Length - 2)
+            if (TrySeparateWorkContainer(workRoot, out var label, out var body))
             {
-                var prefix = workRoot[..middleDot].Trim();
-                var remainder = workRoot[(middleDot + 1)..].Trim();
-                if (LooksLikeBroadcastContainerLabel(prefix) && remainder.Count(char.IsLetterOrDigit) >= 2)
-                {
-                    container = prefix;
-                    workRoot = remainder;
-                }
-            }
-
-            if (container.Length == 0)
-            {
-                var spaceIndex = workRoot.IndexOf(' ');
-                if (spaceIndex >= 2 && spaceIndex <= 28 && spaceIndex < workRoot.Length - 2)
-                {
-                    var prefix = workRoot[..spaceIndex].Trim();
-                    var remainder = workRoot[(spaceIndex + 1)..].Trim();
-                    if (LooksLikeBroadcastContainerLabel(prefix) && remainder.Count(char.IsLetterOrDigit) >= 2)
-                    {
-                        container = prefix;
-                        workRoot = remainder;
-                    }
-                }
+                container = label;
+                workRoot = body;
             }
         }
 
@@ -1441,7 +1622,7 @@ internal static partial class AIrhythmRecommendationEngine
         if (contentType.Length > 0 && subtitle.Count(char.IsLetterOrDigit) >= 2
             && workRoot.IndexOf('(') >= 0 && workRoot.EndsWith(')'))
         {
-            var quotedNumber = Regex.Match(workRoot,
+            var quotedNumber = FixedRegex.Match(workRoot,
                 @"^(?<work>.+?)\s*\(\s*(?<number>[0-9]{1,3})\s*\)$");
             if (quotedNumber.Success
                 && int.TryParse(quotedNumber.Groups["number"].Value,
@@ -1526,7 +1707,7 @@ internal static partial class AIrhythmRecommendationEngine
                 // 作品識別 — A competition/series title in the tail is not mere promotional copy. Treat an explicit
                 // season/year + named event/series as identity-bearing, even when the same text contains promo terms.
                 // This is a generic structural veto and never learns or hardcodes a sponsor or work name.
-                var hasNamedEditionInTail = Regex.IsMatch(candidateTail,
+                var hasNamedEditionInTail = FixedRegex.IsMatch(candidateTail,
                     @"(?:20[0-9]{2}|(?:第\s*[0-9]+\s*(?:回|期|部|シリーズ))|(?:season|series)\s*[0-9]+)",
                     RegexOptions.IgnoreCase)
                     && candidateTail.Count(char.IsLetterOrDigit) >= 10;
@@ -1545,7 +1726,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — Separately identify broadcast derivatives in the canonical structure.  The relation stays
         // separate from Work and the identity key retains a distinct derivative suffix; promotion episodes are
         // never credited as the main work. Only an exact terminal marker after an existing work is accepted.
-        var derivedTail = Regex.Match(workRoot,
+        var derivedTail = FixedRegex.Match(workRoot,
             @"^(?<work>.+?)[\s　]+(?<kind>PR|ＰＲ|予告|みどころ|総集編)$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (derivedTail.Success
@@ -1559,18 +1740,6 @@ internal static partial class AIrhythmRecommendationEngine
                 : derivedKind == "みどころ" ? "みどころ" : "総集編";
             broadcastAttribute = "derived:" + derivedCode;
             workRoot = derivedWork;
-        }
-
-        // 作品識別 — 6) 明示的な放送属性を囲む角括弧は Work から外して BroadcastAttribute へ。 ARIB短タグとは別に、局側が人間向けに書く「TV初放送」等を扱う。
-        var explicitBroadcastBracket = structureSignals.MayHaveExplicitBroadcastBracket
-            ? CanonicalTitleRegex07.Match(workRoot)
-            : Match.Empty;
-        if (explicitBroadcastBracket.Success)
-        {
-            var attr = explicitBroadcastBracket.Groups["attr"].Value.Trim();
-            broadcastAttribute = broadcastAttribute.Length == 0 ? attr : $"{broadcastAttribute}/{attr}";
-            workRoot = (workRoot[..explicitBroadcastBracket.Index] + " "
-                + workRoot[(explicitBroadcastBracket.Index + explicitBroadcastBracket.Length)..]).Trim();
         }
 
         // 処理条件 — 8) 「場所A～場所B 番組名」のような先頭ルート表現は、旅行・紀行・移動系の番組構造が 後続本文から明確な場合だけ Location へ分離する。地名辞書や個別タイトル登録は使わない。
@@ -1619,7 +1788,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 密着する表記も認める（「第16戦バーレーン」など）。後方の空白を境界条件に すると、同一大会のセッションだけが異なる作品へ分裂する。 独立した作品名の前方境界・十分な文字数・非数字条件は維持する。
         // 特定競技や作品名の辞書・例外は使用しない。
         var mayContainRound = workRoot.IndexOf('戦') >= 0
-            && workRoot.IndexOf('第') >= 0;
+            && (workRoot.IndexOf('第') >= 0 || workRoot.Contains("開幕戦") || workRoot.Contains("最終戦"));
         var round = mayContainRound
             ? CanonicalTitleRegex13.Match(workRoot)
             : Match.Empty;
@@ -1638,7 +1807,7 @@ internal static partial class AIrhythmRecommendationEngine
                     stage = session.Groups["stage"].Value.Trim();
                     tail = (tail[..session.Index] + " " + tail[(session.Index + session.Length)..]).Trim();
                 }
-                eventName = "第" + round.Groups["number"].Value + "戦";
+                eventName = round.Groups["round"].Value.Replace(" ", string.Empty);
                 if (tail.Length > 0)
                     eventName += " " + tail;
             }
@@ -1703,7 +1872,7 @@ internal static partial class AIrhythmRecommendationEngine
         // series number untouched.
         if (episode.Length == 0 && (workRoot.IndexOf('(') >= 0 || workRoot.IndexOf('（') >= 0))
         {
-            var numberedSubtitle = Regex.Match(workRoot,
+            var numberedSubtitle = FixedRegex.Match(workRoot,
                 @"^(?<work>.+?)[（(](?<number>[0-9０-９]{1,3})[）)]\s*(?<subtitle>.{3,})$",
                 RegexOptions.CultureInvariant);
             if (numberedSubtitle.Success
@@ -1728,7 +1897,7 @@ internal static partial class AIrhythmRecommendationEngine
             && subtitle.Count(char.IsLetterOrDigit) >= 2
             && workRoot.IndexOf('第') >= 0 && workRoot.IndexOf('夜') >= 0)
         {
-            var numberedNight = Regex.Match(workRoot,
+            var numberedNight = FixedRegex.Match(workRoot,
                 @"^(?<work>.+?)\s+第\s*(?<number>[0-9]{1,3})\s*夜$",
                 RegexOptions.CultureInvariant);
             if (numberedNight.Success
@@ -1822,6 +1991,13 @@ internal static partial class AIrhythmRecommendationEngine
         }
 
         workRoot = NormalizeCanonicalWhitespace(workRoot).Trim(' ', '・', '-', '－', ':', '：');
+        if (IdentifyEdition(value) is { } edition)
+        {
+            series = workRoot = edition.Work;
+            if (edition.Key != edition.Work) seasonOrEdition = container;
+        }
+        if (premiere.Length > 0)
+            broadcastAttribute = broadcastAttribute.Length == 0 ? premiere : $"{broadcastAttribute}/{premiere}";
         return new(container, contentType, series, workRoot, seasonOrEdition, episode, part, subtitle,
             eventName, stage, location, broadcastAttribute, hostAttribute);
     }
@@ -1860,11 +2036,14 @@ internal static partial class AIrhythmRecommendationEngine
         });
     }
 
+    private const int MinimumRelatedWorkLength = 5;
+
     private static bool WorkMatches(string left, string right)
     {
         if (left.Length < 3 || right.Length < 3) return false;
         if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase)) return true;
-        if (Math.Min(left.Length, right.Length) < 5) return false;
+        if (ProtectedEditionKey(left) || ProtectedEditionKey(right)) return false;
+        if (Math.Min(left.Length, right.Length) < MinimumRelatedWorkLength) return false;
         return left.Contains(right, StringComparison.OrdinalIgnoreCase)
             || right.Contains(left, StringComparison.OrdinalIgnoreCase);
     }
@@ -1889,17 +2068,17 @@ internal static partial class AIrhythmRecommendationEngine
         // 外部情報 — A trailing parenthesized number is structurally ambiguous. It may correlate with a recurring
         // Work sequence, but it is not Episode Identity by itself. Retain it as external ambiguity evidence and
         // require the explicit episode contract for episode follow-up.
-        if (Regex.IsMatch(normalized, @"[（(]\s*[0-9０-９]+\s*[）)](?:\s*)$"))
+        if (FixedRegex.IsMatch(normalized, @"[（(]\s*[0-9０-９]+\s*[）)](?:\s*)$"))
             return new(true, AIrhythmExternalEvidenceNeedReason.NumericParenthesizedSuffix);
 
         // 作品識別 — A leading long corner-bracket block often represents a broadcast container, but bracket text
         // can also belong to a work title. Mark it ambiguous instead of stripping it.
-        if (Regex.IsMatch(normalized, @"^【[^【】]{2,}】\s*\S+"))
+        if (FixedRegex.IsMatch(normalized, @"^【[^【】]{2,}】\s*\S+"))
             return new(true, AIrhythmExternalEvidenceNeedReason.LeadingContainerCandidate);
 
         // 外部情報 — Explicit episode/ordinal markers are deterministic local structure. They are handled internally
         // as episode or Work context and never, by themselves, justify an external lookup.
-        if (Regex.IsMatch(normalized, @"(?:第\s*[0-9０-９]+\s*(?:話|回)|[#＃♯]\s*[0-9０-９]+|(?:episode|ep\.?)\s*[0-9０-９]+|[0-9０-９]+\s*話)", RegexOptions.IgnoreCase))
+        if (FixedRegex.IsMatch(normalized, @"(?:第\s*[0-9０-９]+\s*(?:話|回)|[#＃♯]\s*[0-9０-９]+|(?:episode|ep\.?)\s*[0-9０-９]+|[0-9０-９]+\s*話)", RegexOptions.IgnoreCase))
             return new(false, AIrhythmExternalEvidenceNeedReason.None);
 
         return new(false, AIrhythmExternalEvidenceNeedReason.None);
@@ -1933,7 +2112,7 @@ internal static partial class AIrhythmRecommendationEngine
 
         static string Clean(string value)
         {
-            var cleaned = Regex.Replace(value, @"\s+", " ").Trim();
+            var cleaned = FixedRegex.Replace(value, @"\s+", " ").Trim();
             return cleaned.Length <= 160 ? cleaned : cleaned[..160].Trim();
         }
 
@@ -1968,12 +2147,12 @@ internal static partial class AIrhythmRecommendationEngine
         while (queue.Count > 0 && results.Count < 8)
         {
             var value = queue.Dequeue();
-            Add(Regex.Replace(value, @"^【[^【】]{2,}】\s*", string.Empty).Trim());
-            Add(Regex.Replace(value, @"(?:第\s*[0-9０-９]+\s*(?:話|回)|[#＃♯]\s*[0-9０-９]+|(?:episode|ep\.?)\s*[0-9０-９]+|[0-9０-９]+\s*話)(?:\s*[/／].*)?$", string.Empty, RegexOptions.IgnoreCase).Trim());
-            Add(Regex.Replace(value, @"[（(]\s*[0-9０-９]+\s*[）)]\s*$", string.Empty).Trim());
-            Add(Regex.Replace(value, @"(?:\s|　)*(?:PR|ＰＲ|予告|みどころ|総集編)(?:\s|　)*$", string.Empty, RegexOptions.IgnoreCase).Trim());
+            Add(FixedRegex.Replace(value, @"^【[^【】]{2,}】\s*", string.Empty).Trim());
+            Add(FixedRegex.Replace(value, @"(?:第\s*[0-9０-９]+\s*(?:話|回)|[#＃♯]\s*[0-9０-９]+|(?:episode|ep\.?)\s*[0-9０-９]+|[0-9０-９]+\s*話)(?:\s*[/／].*)?$", string.Empty, RegexOptions.IgnoreCase).Trim());
+            Add(FixedRegex.Replace(value, @"[（(]\s*[0-9０-９]+\s*[）)]\s*$", string.Empty).Trim());
+            Add(FixedRegex.Replace(value, @"(?:\s|　)*(?:PR|ＰＲ|予告|みどころ|総集編)(?:\s|　)*$", string.Empty, RegexOptions.IgnoreCase).Trim());
 
-            var quoted = Regex.Match(value, @"[「『]([^」』]{2,80})[」』]");
+            var quoted = FixedRegex.Match(value, @"[「『]([^」』]{2,80})[」』]");
             if (quoted.Success)
                 Add(quoted.Groups[1].Value);
         }
@@ -1997,10 +2176,10 @@ internal static partial class AIrhythmRecommendationEngine
         if (string.IsNullOrWhiteSpace(title))
             return new(string.Empty, string.Empty, string.Empty, string.Empty, string.Empty);
 
-        var normalized = Regex.Replace(
+        var normalized = FixedRegex.Replace(
             StripNonIdentityBroadcastAnnotations(title.Normalize(NormalizationForm.FormKC)).Trim(),
             @"\s+", " ").Trim();
-        var match = Regex.Match(normalized, @"^【([^【】]{2,})】\s*(.+)$");
+        var match = FixedRegex.Match(normalized, @"^【([^【】]{2,})】\s*(.+)$");
         if (!match.Success)
             return new(normalized, string.Empty, string.Empty, string.Empty, string.Empty);
 
@@ -2012,7 +2191,7 @@ internal static partial class AIrhythmRecommendationEngine
         // 作品識別 — A quoted phrase introduced after a colon commonly describes an item/topic within the programme
         // instead of replacing the programme identity. This is structural only: the quoted text is retained as
         // supplemental evidence and no canonical title is rewritten.
-        var topicMatch = Regex.Match(remainder, @"^(.{2,80}?)[：:]\s*[「『]([^」』]{2,80})[」』](?:\s+ほか.*)?$");
+        var topicMatch = FixedRegex.Match(remainder, @"^(.{2,80}?)[：:]\s*[「『]([^」』]{2,80})[」』](?:\s+ほか.*)?$");
         if (topicMatch.Success)
         {
             work = topicMatch.Groups[1].Value.Trim();
@@ -2021,8 +2200,8 @@ internal static partial class AIrhythmRecommendationEngine
 
         // 推薦・学習 — Remove only deterministic suffix forms already handled elsewhere. This yields a search
         // candidate; it does not alter SeriesKey/EvidenceSeriesKey or the stored programme title.
-        work = Regex.Replace(work, @"(?:\s|　)*(?:PR|ＰＲ|予告|みどころ|総集編)(?:\s|　)*$", string.Empty, RegexOptions.IgnoreCase).Trim();
-        work = Regex.Replace(work, @"[（(]\s*[0-9０-９]+\s*[）)]\s*$", string.Empty).Trim();
+        work = FixedRegex.Replace(work, @"(?:\s|　)*(?:PR|ＰＲ|予告|みどころ|総集編)(?:\s|　)*$", string.Empty, RegexOptions.IgnoreCase).Trim();
+        work = FixedRegex.Replace(work, @"[（(]\s*[0-9０-９]+\s*[）)]\s*$", string.Empty).Trim();
 
         return new(normalized, container, remainder, work, topic);
     }
@@ -2083,11 +2262,8 @@ internal static partial class AIrhythmRecommendationEngine
                 || value > 999)
                 continue;
 
-            var service = ServiceIdentityOf(item);
-            if (!service.IsValid)
-                continue;
 
-            var key = BuildNumericServiceSequenceKey(stem, service);
+            var key = EpisodeStem(stem);
             if (!groups.TryGetValue(key, out var values))
             {
                 values = new HashSet<int>();
@@ -2102,8 +2278,6 @@ internal static partial class AIrhythmRecommendationEngine
             StringComparer.OrdinalIgnoreCase);
     }
 
-    private static string BuildNumericServiceSequenceKey(string stem, AIrhythmServiceIdentity service)
-        => $"{CompactIdentity(stem)}|{service.NetworkId}:{service.TransportStreamId}:{service.ServiceId}";
 
     private static IReadOnlyDictionary<string, int[]> BuildNumericParenthesizedEvidenceValuesByService(
         AIrhythmRuntimeSnapshot snapshot)
@@ -2115,11 +2289,10 @@ internal static partial class AIrhythmRecommendationEngine
             if (!TryParseTrailingParenthesizedNumber(title, out var stem, out var value)
                 || IsLikelyCalendarYear(value)
                 || value <= 0
-                || value > 999
-                || !service.IsValid)
+                || value > 999)
                 return;
 
-            var key = BuildNumericServiceSequenceKey(stem, service);
+            var key = EpisodeStem(stem);
             if (!groups.TryGetValue(key, out var values))
             {
                 values = new HashSet<int>();
@@ -2156,8 +2329,7 @@ internal static partial class AIrhythmRecommendationEngine
             || IsLikelyCalendarYear(value)
             || value <= 0
             || value > 999
-            || !service.IsValid
-            || !numericEvidenceValuesByService.TryGetValue(BuildNumericServiceSequenceKey(analysis.ParenthesizedStem, service), out var evidenceValues)
+            || !numericEvidenceValuesByService.TryGetValue(EpisodeStem(analysis.ParenthesizedStem), out var evidenceValues)
             || evidenceValues.Length < 2
             || !evidenceValues.Any(candidate => candidate != value && Math.Abs(candidate - value) == 1))
             return false;
@@ -2192,14 +2364,11 @@ internal static partial class AIrhythmRecommendationEngine
             || IsLikelyCalendarYear(value)
             || value <= 0
             || value > 999
-            || !service.IsValid
-            || !localValuesByService.TryGetValue(BuildNumericServiceSequenceKey(stem, service), out var values)
+            || !localValuesByService.TryGetValue(EpisodeStem(stem), out var values)
             || values.Length < 2)
             return false;
 
-        // 作品識別 — Parenthesized Work-sequence corroboration is valid only on the stable service that supplied the
-        // corroborating local sequence. Never collapse a stem observed on one service into a global work
-        // identity for another service.
+        // Sequence evidence follows the title across all broadcasts.
         if (values.Length >= 3)
             return true;
 
@@ -2220,7 +2389,7 @@ internal static partial class AIrhythmRecommendationEngine
             || value > 999)
             return false;
 
-        key = CompactIdentity(stem);
+        key = EpisodeStem(stem);
         return key.Length >= 3;
     }
 
@@ -2230,11 +2399,10 @@ internal static partial class AIrhythmRecommendationEngine
         out string key)
     {
         key = string.Empty;
-        if (!service.IsValid
-            || !TryGetNumericParenthesizedStemEvidenceKey(title, out var stemKey))
+        if (!TryGetNumericParenthesizedStemEvidenceKey(title, out var stemKey))
             return false;
 
-        key = $"{stemKey}|{service.NetworkId}:{service.TransportStreamId}:{service.ServiceId}";
+        key = stemKey;
         return true;
     }
 
@@ -2275,12 +2443,12 @@ internal static partial class AIrhythmRecommendationEngine
         if (MayContainTournamentScheduleSuffix(normalized) && HasTournamentWorkBoundary(normalized)
             && HasParsedTournamentBroadcastSchedule(ParseCanonicalTitleParts(normalized, alreadyNormalized: true)))
             return false;
-        var match = Regex.Match(normalized, @"^(.*?)[（(]\s*([0-9]+)\s*[）)]\s*$");
+        var match = FixedRegex.Match(normalized, @"^(.*?)[（(]\s*([0-9]+)\s*[）)]\s*$");
         if (!match.Success
             || !int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out value))
             return false;
 
-        stem = Regex.Replace(match.Groups[1].Value, @"\s+", " ").Trim();
+        stem = FixedRegex.Replace(match.Groups[1].Value, @"\s+", " ").Trim();
         return stem.Length >= 2;
     }
 
